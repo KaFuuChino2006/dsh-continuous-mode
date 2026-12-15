@@ -79,7 +79,7 @@ dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 - `client.js` — 浏览器端：原生模型菜单内的一体化强度滑杆、`∞` 开启按钮、Canvas 星云水晶管、实时拖动预览与菜单重复行折叠。
 - `cordis.patch.yml` — DSH bundle 补丁。
 - `preview.png` — 普通档、刚开启、持续工作、独立打磨四种状态预览。
-- `test/` — 盲审门契约回归测试与客户端样式回归测试；当前共 18 项。`package.json` 中的版本为 `1.10.0`。
+- `test/` — 盲审门契约回归测试与客户端样式回归测试；当前共 18 项。`package.json` 中的版本为 `1.10.1`。
 
 ## 开发检查
 
