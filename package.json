@@ -1,6 +1,6 @@
 {
   "name": "dsh-continuous-mode",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "GPT-style persistent quality mode for DeepSeek Harness: a unified reasoning-strength slider (including explicit Off), infinity button and draggable promo-film-quality starfield crystal tube rendered on Canvas, manual-only by default with an opt-in AI activation setting, AI-authored goals, deeper reasoning effort, native Agent Teams collaboration, and evidence-driven review-and-refinement.",
   "type": "module",
   "license": "MIT",
