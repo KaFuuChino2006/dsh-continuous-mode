@@ -46,6 +46,8 @@ const API_PREFIX = '/continuous-mode/api-v2'
 const MAX_GOAL_ROUNDS = 128
 const MAX_BODY_BYTES = 16 * 1024
 const STATE_VERSION = 1
+const COMPANION_PACKAGE = 'dsh-task-reliability'
+const COMPANION_MIN_VERSION = '0.4.15'
 const WORK_PHASE = 'work'
 const AUDIT_PHASE = 'audit'
 const AUDIT_OBJECTIVE_PREFIX = '独立复查与打磨：'
@@ -84,6 +86,21 @@ function boundedInteger(value, fallback, min, max) {
   else if (raw && typeof raw === 'object' && typeof raw.get === 'function') raw = raw.get()
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback
   return Math.max(min, Math.min(max, Math.floor(raw)))
+}
+
+function versionTuple(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(String(value ?? '').trim())
+  return match ? match.slice(1).map(Number) : null
+}
+
+function versionAtLeast(value, minimum) {
+  const have = versionTuple(value)
+  const need = versionTuple(minimum)
+  if (!have || !need) return false
+  for (let index = 0; index < 3; index += 1) {
+    if (have[index] !== need[index]) return have[index] > need[index]
+  }
+  return true
 }
 
 function rootObjectiveOf(objective) {
@@ -457,6 +474,12 @@ export class ContinuousModeService {
     this.reviewRuns = new Map()
     this.reviewTasks = new Set()
     this.retryTimers = new Map()
+    const profileName = process.env.DSH_PROFILE || 'desktop'
+    this.companionDir = options.companionDir
+      ?? process.env.DSH_PROFILE_DIR
+      ?? (process.env.DSH_HOME ? join(process.env.DSH_HOME, 'profiles', profileName) : join(homedir(), '.dsh', 'profiles', profileName))
+    this.companionCacheMs = boundedInteger(options.companionCacheMs, 15000, 0, 10 * 60 * 1000)
+    this.companionCache = undefined
     const reviewTimeoutMinutes = boundedInteger(
       options.reviewTimeoutMinutes,
       NATIVE_REVIEW_LIMITS.reviewTimeoutMs / 60000,
@@ -907,6 +930,8 @@ export class ContinuousModeService {
     rec.reviewing = false
     rec.reviewDirty = false
     this.stopRecord(agent, agent.id, reason, detail)
+    const stopped = this.lastStops.get(agent.id)
+    if (stopped && rec.lastReview) stopped.review = rec.lastReview
     await this.persist().catch(() => {})
   }
 
@@ -970,6 +995,14 @@ export class ContinuousModeService {
           const verdict = await this.waitForReviewer(agent, rootObjectiveOf(goal.objective), run)
           if (!verdict || run.cancelled || this.disposed || this.records.get(sessionId) !== rec) return
           delete rec.lastError
+          rec.lastReview = {
+            outcome: verdict.verdict,
+            summary: verdict.summary,
+            issues: [...verdict.issues].slice(0, 20),
+            evidence: [...verdict.evidence].slice(0, 20),
+            at: Date.now(),
+            failures: attempt - 1,
+          }
           // Remove the run before handing a revision request back through the
           // per-session reconcile chain; otherwise the active-run guard would
           // correctly reject that new reconcile as a duplicate.
@@ -981,6 +1014,14 @@ export class ContinuousModeService {
           lastError = errorText(error)
           if (run.cancelled || this.disposed || this.records.get(sessionId) !== rec) return
           this.logger.warn?.(`[continuous-mode] ${sessionId}: independent review attempt ${attempt}/${maxAttempts} failed: ${lastError}`)
+          rec.lastReview = {
+            outcome: 'unavailable',
+            summary: `独立复核暂不可用（${attempt}/${maxAttempts}）：${lastError}`,
+            issues: [],
+            evidence: [],
+            at: Date.now(),
+            failures: attempt,
+          }
           if (attempt < maxAttempts) {
             rec.lastError = `独立复核暂不可用（${attempt}/${maxAttempts}）：${lastError}`
             await new Promise((resolve) => {
@@ -1328,6 +1369,10 @@ export class ContinuousModeService {
     this.restoreReasoning(agent, rec)
     if (rec.teamRestore) this.pendingTeamRestores.add(sessionId)
     const stopped = this.disableRecord(sessionId, reason, detail)
+    if (stopped && rec.lastReview) {
+      const stop = this.lastStops.get(sessionId)
+      if (stop) stop.review = rec.lastReview
+    }
     if (stopped && rec.teamRestore && agent) void this.queueTeamRestore(agent, sessionId)
     return stopped
   }
@@ -1347,6 +1392,7 @@ export class ContinuousModeService {
     }
     if (!this.records.size) return
     for (const [sessionId, rec] of [...this.records]) {
+      if (rec.suspended) continue
       if (rec.goalId === undefined && rec.phase !== AUDIT_PHASE) {
         // A waiting session only starts from a human message, never from a
         // goal round or an old system-generated turn.
@@ -1397,6 +1443,11 @@ export class ContinuousModeService {
       }
       this.stopRecord(agent, agent.id, 'goal-complete')
       this.queueSave()
+      return
+    }
+    if (goal.phase === 'paused' && rec.suspended) {
+      // Paused by this switch's explicit Pause control; keep the record so
+      // Resume can re-arm the same native goal.
       return
     }
     if (goal.phase === 'blocked' || goal.phase === 'paused') {
@@ -1536,7 +1587,7 @@ export class ContinuousModeService {
     if (this.disposed) return
     const sessionId = agent.id
     const rec = this.records.get(sessionId)
-    if (!rec) return
+    if (!rec || rec.suspended) return
     await this.ensureTeam(agent, rec)
     if (this.disposed || this.records.get(sessionId) !== rec) return
     await this.applyReasoningBoost(agent, rec)
@@ -1735,6 +1786,8 @@ export class ContinuousModeService {
     const rec = this.records.get(sessionId)
     const agent = this.agents.get(sessionId)
     const goal = agent ? this.goals.get(agent) : undefined
+    const companion = await this.inspectCompanion()
+    const stop = rec ? null : this.lastStops.get(sessionId) ?? null
     const reviewing = Boolean(rec?.reviewing)
     const waiting = Boolean(
       rec
@@ -1745,6 +1798,7 @@ export class ContinuousModeService {
       sessionId,
       enabled: Boolean(rec),
       waiting,
+      paused: rec?.suspended === true,
       phase: rec?.phase ?? null,
       reviewing,
       stage: rec?.stage ?? null,
@@ -1762,8 +1816,114 @@ export class ContinuousModeService {
         ? null
         : summary(goal),
       lastError: rec?.lastError ?? null,
-      lastStop: rec ? null : this.lastStops.get(sessionId) ?? null,
+      lastStop: stop,
+      review: rec ? this.publicReview(rec) : stop?.review ?? null,
+      companion,
     }
+  }
+
+  publicReview(rec) {
+    if (!rec || !rec.lastReview) return null
+    return rec.lastReview
+  }
+
+  async inspectCompanion(force = false) {
+    const now = Date.now()
+    if (!force && this.companionCache && now - this.companionCache.at < this.companionCacheMs) {
+      return this.companionCache.value
+    }
+    const base = {
+      package: COMPANION_PACKAGE,
+      minVersion: COMPANION_MIN_VERSION,
+      installed: false,
+      compatible: false,
+      version: null,
+      status: 'unknown',
+      detail: '',
+    }
+    let value
+    if (!this.companionDir) {
+      value = { ...base, detail: '未找到 DSH profile 目录，无法检查配套插件。' }
+    } else {
+      const packageDir = join(this.companionDir, 'node_modules', COMPANION_PACKAGE)
+      try {
+        const pkg = JSON.parse(await readFile(join(packageDir, 'package.json'), 'utf8'))
+        const version = typeof pkg?.version === 'string' ? pkg.version : null
+        if (!versionAtLeast(version, COMPANION_MIN_VERSION)) {
+          value = { ...base, installed: true, version, status: 'outdated', detail: `当前 ${COMPANION_PACKAGE}${version ? `@${version}` : ''} 尚未包含等待您确认的修复；需要 ≥ ${COMPANION_MIN_VERSION}。` }
+        } else {
+          let verify = ''
+          let events = ''
+          try {
+            ;[verify, events] = await Promise.all([
+              readFile(join(packageDir, 'lib', 'verify.js'), 'utf8'),
+              readFile(join(packageDir, 'lib', 'events.js'), 'utf8'),
+            ])
+          } catch {}
+          const steerInstalled = /agent\.steer\(userMessage\((?:DIRECT_CONTINUE_TEXT|reason)\b/.test(verify)
+          const noReentry = /\bautoTaskBelongsToGoal\b/.test(events)
+          if (steerInstalled && noReentry) {
+            value = { ...base, installed: true, compatible: true, version, status: 'ok', detail: `已安装 ${COMPANION_PACKAGE}@${version}；直接插话修复和防重复续跑修复均已就绪。` }
+          } else {
+            value = { ...base, installed: true, version, status: 'incompatible', detail: `已安装 ${COMPANION_PACKAGE}@${version}，但缺少直接插话或防重复续跑修复；请更新到配套修复版。` }
+          }
+        }
+      } catch (error) {
+        const code = error && typeof error === 'object' ? error.code : undefined
+        if (code === 'ENOENT') {
+          value = { ...base, status: 'missing', detail: `未安装配套插件 ${COMPANION_PACKAGE}（需要 ≥ ${COMPANION_MIN_VERSION}）；自动验证/插话可能不完整。` }
+        } else {
+          value = { ...base, status: 'unknown', detail: `无法读取配套插件状态：${errorText(error)}` }
+        }
+      }
+    }
+    this.companionCache = { at: now, value }
+    return value
+  }
+
+  async control(sessionId, action) {
+    await this.ready
+    if (this.disposed) throw new HttpError(503, 'continuous mode service is stopping')
+    if (action === 'stop') return this.setEnabled(sessionId, false)
+    const rec = this.records.get(sessionId)
+    const agent = this.agents.get(sessionId)
+    if (!rec) throw new HttpError(409, 'continuous mode is not enabled for this session')
+    if (!['pause', 'resume', 'reconcile'].includes(action)) throw new HttpError(400, 'unsupported control action')
+    if (action === 'pause') {
+      if (rec.suspended) return this.status(sessionId)
+      rec.suspended = true
+      let goal
+      try {
+        goal = agent ? this.goals.get(agent) : undefined
+        if (goal && rec.goalId !== undefined && goal.id === rec.goalId && goal.phase === 'active') {
+          rec.adjusting = true
+          try {
+            await this.goals.pause(agent, { id: goal.id, revision: goal.revision })
+          } finally {
+            delete rec.adjusting
+          }
+        }
+      } catch (error) {
+        rec.suspended = false
+        throw new HttpError(500, `could not pause managed goal: ${errorText(error)}`)
+      }
+      await this.persist().catch((error) => this.setRecordError(sessionId, error))
+      return this.status(sessionId)
+    }
+    if (action === 'resume') {
+      if (!rec.suspended) return this.status(sessionId)
+      rec.suspended = false
+      delete rec.lastError
+      await this.persist().catch((error) => this.setRecordError(sessionId, error))
+      if (agent) {
+        await this.enqueueReconcile(agent)
+      }
+      return this.status(sessionId)
+    }
+    if (rec.suspended) throw new HttpError(409, 'continuous mode is paused; resume it before reconciling')
+    if (!agent) throw new HttpError(404, 'session is not active')
+    await this.enqueueReconcile(agent)
+    return this.status(sessionId)
   }
 
   suppressAutomatic(sessionId) {
@@ -1972,6 +2132,23 @@ export class ContinuousModeService {
         const sessionId = validateSessionId(body.sessionId)
         if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled must be a boolean')
         const state = await this.setEnabled(sessionId, body.enabled)
+        writeJson(response, 200, { ok: true, state })
+        return
+      }
+      if (path === `${API_PREFIX}/control`) {
+        if (request.method !== 'POST') {
+          response.setHeader?.('allow', 'POST')
+          throw new HttpError(405, 'method not allowed')
+        }
+        if (request.headers?.['x-continuous-mode'] !== 'control') {
+          throw new HttpError(403, 'missing same-origin request header')
+        }
+        const body = await readJsonBody(request)
+        const sessionId = validateSessionId(body.sessionId)
+        if (typeof body.action !== 'string' || !['pause', 'resume', 'reconcile', 'stop'].includes(body.action)) {
+          throw new HttpError(400, 'action must be pause, resume, reconcile, or stop')
+        }
+        const state = await this.control(sessionId, body.action)
         writeJson(response, 200, { ok: true, state })
         return
       }

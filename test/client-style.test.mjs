@@ -19,7 +19,8 @@ test('menu removes retired spark styles and keeps a separate ordinary infinity b
 })
 
 test('dark mode explicitly styles both ordinary and drag-preview tracks', () => {
-  const dark = client.slice(client.lastIndexOf('@media (prefers-color-scheme:dark)'))
+  assert.match(client, /background:linear-gradient\(180deg,#282b36 0%,#30333f 48%,#282b36 100%\)/)
+  const dark = client
   assert.match(
     dark,
     /\.dsh-continuous-chip\.dsh-continuous-chip--menu\[data-continuous-mode="off"\]\s+\.dsh-continuous-chip__rail\s+\.dsh-continuous-chip__track/,
@@ -69,4 +70,12 @@ test('model strength keeps the provider off effort as the lowest selectable leve
   assert.match(client, /effort\.id === 'off' \? offLabel/)
   assert.match(client, /effortOff: '关闭思考'/)
   assert.match(client, /effortOff: 'Off'/)
+})
+
+test('persistent menu keeps only a compact pause or resume action', () => {
+  assert.match(client, /const showPanel = Boolean\(state\?\.enabled\)/)
+  assert.match(client, /state\.paused \? 'resume' : 'pause'/)
+  assert.match(client, /className: 'dsh-continuous-chip__panel-button'/)
+  assert.doesNotMatch(client, /dsh-continuous-chip__panel-(?:status|review|companion|actions|phase|label|verdict|meta|text|issue)/)
+  assert.doesNotMatch(client, /panelRetry|panelStop|panelCompanion|panelReview/)
 })

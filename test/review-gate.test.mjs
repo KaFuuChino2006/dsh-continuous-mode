@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -557,4 +557,61 @@ test('turning OFF during a hanging reviewer creation returns immediately and dis
   assert.equal(off.enabled, false)
   release(late)
   await waitFor(() => late.disposed === true, { label: 'late handle disposed after OFF' })
+})
+
+test('status reports companion dependency missing, outdated, incompatible and ready states', async (t) => {
+  const companionDir = await mkdtemp(join(tmpdir(), 'dsh-companion-test-'))
+  t.after(() => rm(companionDir, { recursive: true, force: true }))
+  const h = await makeReviewService(t, () => {}, { companionDir, companionCacheMs: 0 })
+  assert.equal((await h.service.status('s1')).companion.status, 'missing')
+  const pkgDir = join(companionDir, 'node_modules', 'dsh-task-reliability')
+  await mkdir(join(pkgDir, 'lib'), { recursive: true })
+  await writeFile(join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-task-reliability', version: '0.4.14' }))
+  assert.equal((await h.service.status('s1')).companion.status, 'outdated')
+  await writeFile(join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-task-reliability', version: '0.4.15' }))
+  await writeFile(join(pkgDir, 'lib', 'verify.js'), 'agent.steer(userMessage(DIRECT_CONTINUE_TEXT(draft)))')
+  await writeFile(join(pkgDir, 'lib', 'events.js'), 'const legacy = true')
+  assert.equal((await h.service.status('s1')).companion.status, 'incompatible')
+  await writeFile(join(pkgDir, 'lib', 'events.js'), 'function autoTaskBelongsToGoal() { return true }')
+  const ok = (await h.service.status('s1')).companion
+  assert.equal(ok.status, 'ok')
+  assert.equal(ok.compatible, true)
+  assert.equal(ok.version, '0.4.15')
+})
+
+test('pause keeps the switch ON and resume re-arms the same native goal through control API', async (t) => {
+  const h = await enabledWithGoal(t, () => {})
+  const headers = { 'content-type': 'application/json', 'x-continuous-mode': 'control' }
+  const denied = await makeHttpRequest(h.service, { method: 'POST', path: '/continuous-mode/api-v2/control', body: JSON.stringify({ sessionId: 's1', action: 'pause' }) })
+  assert.equal(denied.status, 403)
+  const paused = await makeHttpRequest(h.service, { method: 'POST', path: '/continuous-mode/api-v2/control', headers, body: JSON.stringify({ sessionId: 's1', action: 'pause' }) })
+  assert.equal(paused.status, 200)
+  assert.equal(paused.json.state.enabled, true)
+  assert.equal(paused.json.state.paused, true)
+  assert.equal(h.goals.get(h.agent).phase, 'paused')
+  await flush(h.service)
+  assert.equal(h.service.records.has('s1'), true)
+  const resumed = await h.service.control('s1', 'resume')
+  assert.equal(resumed.enabled, true)
+  assert.equal(resumed.paused, false)
+  assert.equal(h.goals.get(h.agent).phase, 'active')
+  assert.equal(h.goals.get(h.agent).activation, 'armed')
+})
+
+test('status exposes structured independent review verdict, issues and evidence', async (t) => {
+  const revise = { verdict: 'revise', summary: '发现一处回归', issues: ['补齐边界测试'], evidence: ['tests/edge.test.mjs missing'] }
+  const h = await enabledWithGoal(t, (rec, index) => rec.verdict(index === 0 ? revise : PASS), { reviewRetryDelayMs: 1 })
+  await h.goals.complete(h.agent)
+  await waitFor(async () => (await h.service.status('s1')).review?.outcome === 'revise', { label: 'revision verdict visible' })
+  let state = await h.service.status('s1')
+  assert.equal(state.enabled, true)
+  assert.deepEqual(state.review.issues, ['补齐边界测试'])
+  assert.deepEqual(state.review.evidence, ['tests/edge.test.mjs missing'])
+  await waitFor(() => h.service.records.get('s1') && h.goals.get(h.agent)?.objective?.startsWith('复核整改：'), { label: 'rework goal created' })
+  await h.goals.complete(h.agent)
+  await waitFor(async () => !(await h.service.status('s1')).enabled, { label: 'second review pass closes' })
+  state = await h.service.status('s1')
+  assert.equal(state.lastStop.reason, 'verified-pass')
+  assert.equal(state.review.outcome, 'pass')
+  assert.equal(state.review.evidence.length, 1)
 })

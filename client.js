@@ -995,6 +995,39 @@ window.__ModuleLoader__.load({
   .dsh-continuous-chip__infinity-button{border-color:#4a4c5c;background:linear-gradient(180deg,#333541 0%,#2b2d38 100%);color:#c6a8ff;box-shadow:0 1px 2px rgba(0,0,0,.25),inset 0 1px 0 rgba(255,255,255,.06)}
   .dsh-continuous-chip__infinity-button:hover:not(:disabled){color:#dcc9ff;border-color:rgba(193,160,255,.42);background:#3a334a}
 }
+
+.dsh-continuous-chip__panel{
+  position:relative;
+  z-index:7;
+  display:flex;
+  width:100%;
+  margin-top:8px;
+  box-sizing:border-box;
+  cursor:default;
+}
+.dsh-continuous-chip__panel-button{
+  appearance:none;
+  width:100%;
+  border:1px solid rgba(108,83,173,.25);
+  border-radius:10px;
+  padding:6px 10px;
+  background:rgba(255,255,255,.82);
+  color:#4f3b8e;
+  font:inherit;
+  font-size:11px;
+  font-weight:650;
+  letter-spacing:.08em;
+  cursor:pointer;
+  transition:background .15s ease,border-color .15s ease,transform .12s ease;
+}
+.dsh-continuous-chip__panel-button:hover:not(:disabled){background:#fff;border-color:rgba(108,83,173,.5)}
+.dsh-continuous-chip__panel-button:active:not(:disabled){transform:scale(.96)}
+.dsh-continuous-chip__panel-button:focus-visible{outline:2px solid var(--cm-focus,#7a5be0);outline-offset:1px}
+.dsh-continuous-chip__panel-button:disabled{opacity:.5;cursor:default}
+@media (prefers-color-scheme:dark){
+  .dsh-continuous-chip__panel-button{border-color:rgba(185,164,255,.22);background:rgba(55,55,76,.9);color:#d3c4ff}
+  .dsh-continuous-chip__panel-button:hover:not(:disabled){background:#494869;border-color:rgba(185,164,255,.48)}
+}
 `
     }
 
@@ -1019,6 +1052,14 @@ window.__ModuleLoader__.load({
         && (lg?.maxGoalRounds ?? null) === (rg?.maxGoalRounds ?? null)
         && (ls?.reason ?? null) === (rs?.reason ?? null)
         && (ls?.at ?? null) === (rs?.at ?? null)
+        && left.paused === right.paused
+        && JSON.stringify(left.review ?? null) === JSON.stringify(right.review ?? null)
+        && JSON.stringify(left.companion ?? null) === JSON.stringify(right.companion ?? null)
+        && left.stage === right.stage
+        && left.reviewing === right.reviewing
+        && left.iteration === right.iteration
+        && left.roundsBanked === right.roundsBanked
+        && Math.floor((left.elapsedMs ?? 0) / 60000) === Math.floor((right.elapsedMs ?? 0) / 60000)
     }
 
     const COPY = {
@@ -1055,6 +1096,9 @@ window.__ModuleLoader__.load({
         ariaOn: '关闭持续模式',
         ariaOff: '开启持续模式',
         strengthAria: '推理强度。左右拖动或使用方向键调节；点击右侧无穷按钮开启持续模式',
+        panelControls: '持续模式控制',
+        panelPause: '暂停',
+        panelResume: '继续',
       },
       en: {
         off: 'Continuous',
@@ -1089,6 +1133,9 @@ window.__ModuleLoader__.load({
         ariaOn: 'Turn off continuous mode',
         ariaOff: 'Turn on continuous mode',
         strengthAria: 'Reasoning effort. Drag or use arrow keys to adjust; press the infinity button to start Persistent mode',
+        panelControls: 'Continuous mode controls',
+        panelPause: 'Pause',
+        panelResume: 'Resume',
       },
     }
 
@@ -1495,6 +1542,45 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, locked])
 
+      const control = useCallback(async (action) => {
+        if (!sessionId || pendingRef.current || locked) return false
+        pendingRef.current = true
+        setPending(true)
+        setRequestError('')
+        pollAbort.current?.abort()
+        const generation = ++requestGeneration.current
+        try {
+          const response = await fetch('/continuous-mode/api-v2/control', {
+            method: 'POST',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: {
+              'content-type': 'application/json',
+              'x-continuous-mode': 'control',
+            },
+            body: JSON.stringify({ sessionId, action }),
+          })
+          const payload = await response.json().catch(() => null)
+          if (!response.ok || !payload?.ok) throw new Error(payload?.error || `HTTP ${response.status}`)
+          if (alive.current && requestGeneration.current === generation) {
+            setState(payload.state)
+            broadcastStatus(sessionId, payload.state)
+          }
+          return true
+        } catch (error) {
+          if (alive.current && requestGeneration.current === generation) {
+            setRequestError(String(error?.message || error))
+          }
+          return false
+        } finally {
+          if (alive.current && requestGeneration.current === generation) {
+            pendingRef.current = false
+            requestGeneration.current += 1
+            setPending(false)
+          }
+        }
+      }, [sessionId, locked])
+
       const chooseEffort = useCallback(async (choice, targetProgress) => {
         const current = modelSnapshotRef.current?.current
         const select = props.continuousSelect
@@ -1893,7 +1979,27 @@ window.__ModuleLoader__.load({
         track,
         infinityButton,
       )
+      const showPanel = Boolean(state?.enabled)
+      let panel = null
+      if (showPanel) {
+        panel = h(
+          'div',
+          {
+            key: 'panel',
+            className: 'dsh-continuous-chip__panel',
+            role: 'group',
+            'aria-label': copy.panelControls,
+          },
+          h('button', {
+            type: 'button',
+            className: 'dsh-continuous-chip__panel-button',
+            disabled: pending || locked,
+            onClick: () => { void control(state.paused ? 'resume' : 'pause') },
+          }, state.paused ? copy.panelResume : copy.panelPause),
+        )
+      }
       const children = [heading, rail]
+      if (panel) children.push(panel)
       if (pulse) {
         children.push(h('span', {
           key: `burst-${pulse.key}`,
