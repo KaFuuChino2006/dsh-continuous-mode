@@ -6,11 +6,11 @@
 
 ## 功能
 
-- **任务注册表**：手动注册（面板 / API / `/task`）或自动跟踪（开启 tracking 后，会话存在活动 goal 时保守登记），持久化到 `$DSH_HOME/task-reliability.json`（未设 `DSH_HOME` 时 `~/.dsh/task-reliability.json`；原子写 + 防抖）。
+- **任务注册表**：手动注册（面板 / API / `/task`）或自动跟踪（开启 tracking 后，仅为正在执行、处于 armed 状态的当前 goal 登记一次；任务 done / failed / paused 后不会在同一 goal 的后续 idle 中重新建任务催办，新 goal 仍可独立登记），持久化到 `$DSH_HOME/task-reliability.json`（未设 `DSH_HOME` 时 `~/.dsh/task-reliability.json`；原子写 + 防抖）。
 - **超时/失败自动重试**：接管 `agent/request-error` 的瞬态失败（默认码集：TIMEOUT / ETIMEDOUT / ECONNRESET / ECONNABORTED / STREAM_IDLE_TIMEOUT / TRANSPORT / NETWORK / SERVER / RATE_LIMIT / EMPTY_RESPONSE），指数退避（上限 30s）+ 每会话 60s 窗口内次数上限；其余失败委托 `next()`。
 - **任务自动继续**：回合即将结束时若存在活动任务则注入继续指令，带防死循环护栏（每任务循环上限 / 冷却 / 每分钟动作数全局上限 / abort 检查）。
 - **输出截断自动补完**：普通对话回合因输出上限或异常中断且输出不完整时自动注入继续指令（受每会话上限 + 冷却约束；用户主动停止不自动继续）。完整性用启发式判定（未闭合代码围栏 / `$$` 公式 / 表格，或结尾停在半句）；`finishReason = max-tokens` 且会话 todo 清单仍有未完成项时也补完。回合以 error 结束（不触发 turn-stopping）由 `agent/error` 标记 + `agent/status` idle 事后 followup 补完。
-- **完成度校验 agent**：开启校验模式后，会话结束时用独立 agent 判断任务是否真正完成，未完成时通过 `steer` 直接插话让主 agent 带着校验结论继续（不再排入 `followup` 队列），校验次数达上限标记任务失败。
+- **完成度校验 agent**：开启校验模式后，会话结束时用独立 agent 判断任务是否真正完成。结果分三档：`pass` 直接结案；`blocking` 通过 `steer` 直接插话让主 agent 带着校验结论继续（不再排入 `followup` 队列）；`advisory` 是可选打磨建议，默认静默记入任务备注并结案，不触发继续。仍兼容旧版 `{ done, reason }` 格式；校验异常降级同样走 `steer`，校验次数达上限标记任务失败。
 - **死循环干预（三类）**：**思考重复**（reasoning 段落 n-gram 相似度，默认阈值 0.8、连续 3 段）终止循环回合并注入分级打断指令；**工具调用循环**（同工具同参连续 3 次，或窗口内首尾序列重复，默认窗口 4）直接抛错中断回合，只读/轮询类工具默认不纳入检测；**无进展循环**（连续 3 轮无新增产出）注入打断指令。每会话干预次数有上限，超限放弃并记日志。
 - **休眠/重启/锁屏恢复**：启动后延迟 `resumeGraceMs`（默认 2s）扫描活动任务，经 `agents.resume` 恢复会话并注入继续指令（`resumeAt` 幂等）；停滞看门狗定期扫描长时间无进展的任务（锁屏/休眠/断网）自动唤醒，无需重启 DSH。
 - **ask 超时自动继续**：`ask_user_question` 长时间无响应（非自主决策模式默认 30 分钟）自动降级——记录待确认问题 + 注入继续指令 + 返回模拟回答（有选项则选第一个），任务不挂起；超时后用户迟到提交的回答不会被静默丢弃，会写入待确认列表并注入「用户已回答」提示。
@@ -68,6 +68,7 @@ cat ~/.dsh/profiles/<profile>/.dsh-market/state.json
 - `retryMax`（3）/ `retryBaseMs`（1000）/ `retryableCodes`：重试次数上限、指数退避基数、触发重试的错误码集合（数组，空数组回退默认码集）。
 - `maxLoop`（8）/ `steerCooldownMs`（8000）/ `rateMaxActions`（12）：每任务自动继续上限、两次继续最小间隔、每分钟动作数全局上限。
 - `maxVerify`（3）：每任务完成度校验次数上限。
+- `verifyAdvisorySilent`（`true`）：静默处理校验返回的 `advisory` 建议，不插话、不增加轮数；设为 `false` 则把建议按阻塞项继续处理。设置页对应开关为「静默可选建议」。
 - `rescueOnTruncation`（true）/ `rescueMaxPerSession`（2）/ `rescueCooldownMs`（30000）：截断自动补完开关、每会话上限、间隔。
 - `askTimeoutMs`（1800000，0=禁用）：ask 超时后记录待确认问题 + 注入继续指令 + 模拟回答。
 - `watchdogIntervalMs`（300000，0=禁用看门狗）/ `stallTimeoutMs`（600000）：停滞看门狗检查间隔、停滞判定阈值。

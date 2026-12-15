@@ -153,6 +153,7 @@ export function registerTask(store, input) {
         status: 'active',
         mode: input.mode === 'verify' ? 'verify' : 'direct',
         source: input.source === 'auto' ? 'auto' : 'manual',
+        ...(typeof input.goalId === 'string' && input.goalId !== '' ? { goalId: input.goalId } : {}),
         loopCount: 0,
         verifyCount: 0,
         lastSteerAt: 0,

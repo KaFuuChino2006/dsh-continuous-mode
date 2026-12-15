@@ -36,6 +36,7 @@ export function configToPlain(options) {
         retryMax: options.retryMax,
         maxLoop: options.maxLoop,
         maxVerify: options.maxVerify,
+        verifyAdvisorySilent: options.verifyAdvisorySilent,
         retryableCodes: [...options.retryableCodes],
         retryBaseMs: options.retryBaseMs,
         autopilot: options.autopilot,

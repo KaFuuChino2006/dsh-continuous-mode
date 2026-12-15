@@ -112,6 +112,7 @@ function buildOptionsFrom(c) {
         retryMax: positiveInt(c.retryMax, RETRY_MAX),
         maxLoop: positiveInt(c.maxLoop, MAX_LOOP),
         maxVerify: positiveInt(c.maxVerify, MAX_VERIFY),
+        verifyAdvisorySilent: c.verifyAdvisorySilent !== false,
         retryableCodes: codeSet(c.retryableCodes),
         retryBaseMs: nonNegInt(c.retryBaseMs, RETRY_BASE_MS),
         autopilot: c.autopilot === true,

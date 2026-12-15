@@ -116,6 +116,10 @@ const strings = {
     settingsMaxLoopHint: () => (isZh() ? '任务未完成自动继续的次数上限' : 'Cap for auto-continue of unfinished tasks'),
     settingsMaxVerify: () => (isZh() ? '校验次数上限' : 'Max verifies'),
     settingsMaxVerifyHint: () => (isZh() ? '完成度校验 agent 的校验次数上限' : 'Cap for completion-verification runs'),
+    settingsVerifyAdvisorySilent: () => (isZh() ? '静默可选建议' : 'Silence advisory notes'),
+    settingsVerifyAdvisorySilentHint: () => isZh()
+        ? '校验只剩可选打磨建议时直接结案，不向会话插话；仅明确缺项才提示继续'
+        : 'Close silently when verification leaves only optional polish notes; steer only for missing required outcomes',
     settingsSteerCooldownMs: () => (isZh() ? '继续冷却（毫秒）' : 'Continue cooldown (ms)'),
     settingsSteerCooldownMsHint: () => (isZh() ? '两次自动继续之间的最小间隔' : 'Min interval between auto-continues'),
     settingsAskTimeoutMs: () => (isZh() ? 'ask 超时（毫秒）' : 'Ask timeout (ms)'),
@@ -480,6 +484,13 @@ const SETTINGS_SECTIONS = [
                 key: 'maxVerify',
                 fallback: 3,
                 numeric: true,
+            },
+            {
+                label: () => strings.settingsVerifyAdvisorySilent(),
+                hint: () => strings.settingsVerifyAdvisorySilentHint(),
+                key: 'verifyAdvisorySilent',
+                fallback: true,
+                switch: true,
             },
             {
                 label: () => strings.settingsSteerCooldownMs(),

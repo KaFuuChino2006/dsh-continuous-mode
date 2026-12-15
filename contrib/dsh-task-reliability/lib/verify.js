@@ -10,6 +10,7 @@ import { withTimeout, userMessage } from './util.js';
 import { lastAssistantText, summarizeSession } from './text.js';
 import { DIRECT_CONTINUE_TEXT, RESUME_CONTINUE_TEXT, VERIFY_TIMEOUT_MS, WAKE_CONTINUE_TEXT } from './constants.js';
 import { PLUGIN_EVENTS } from './emit.js';
+import { parseConclusion } from './verdict.js';
 function verifyPrompt(task, summary) {
     return `你是一个任务完成度校验员。请阅读以下任务与当前会话进展，判断任务是否已经真正完成。
 
@@ -19,9 +20,13 @@ function verifyPrompt(task, summary) {
 ${summary}
 
 请严格只输出一个 JSON 对象（不要输出其他内容）：
-{"done": true 或 false, "reason": "完成或未完成的简明原因（50 字以内）"}
+{"verdict": "pass" | "blocking" | "advisory", "reason": "简明原因或可选建议（50 字以内）"}
 
-判断标准：任务的所有要求是否都已被满足；如果还有未完成、未验证、或中途中断的部分，done 必须为 false。`;
+判定规则：
+- pass：用户明确要求的交付物、行为或修复都已满足，可以交付。
+- blocking：明确要求的目标仍缺失、错误、不可用、中途中断，或关键声明尚无证据。只有这种结果才值得打断并让主 Agent 继续。
+- advisory：核心任务已经可以交付，只剩可选打磨、风格偏好、额外优化、非必需的补充测试或锦上添花。不要因为可选改进而阻塞结案。
+严格区分“必须满足”与“可以更好”；不要提出原任务之外的新要求。`;
 }
 function verifyServiceReady(agents) {
     return agents !== undefined && agents !== null && typeof agents.create === 'function';
@@ -120,8 +125,24 @@ function concludeDone(ctx, task, agent, save, emit, conclusion) {
 function logVerifyContinue(ctx, task, agent, conclusion) {
     ctx.logger?.info?.(`[dsh-task-reliability] 完成度校验未完成，唤醒继续（taskId=${task.id}，sessionId=${agent.id}，原因=${conclusion?.reason || '无结论'}）`);
 }
+/** 仅剩可选建议：静默结案并记录备注，不向主会话插话。 */
+function concludeAdvisory(ctx, task, agent, save, emit, conclusion) {
+    task.status = 'done';
+    task.lastVerifyNote = conclusion.reason;
+    task.updatedAt = Date.now();
+    save();
+    ctx.logger?.info?.(`[dsh-task-reliability] 完成度校验通过（仅可选建议，静默结案；taskId=${task.id}，sessionId=${agent.id}，备注=${conclusion.reason || '无'}）`);
+    emit?.(PLUGIN_EVENTS.VERIFY, {
+        sessionId: task.sessionId,
+        action: 'verify-advisory',
+        reason: conclusion.reason !== '' ? conclusion.reason : 'advisory',
+        taskId: task.id,
+        verifyCount: task.verifyCount,
+        silent: true,
+    });
+}
 /** 完整校验流程：创建校验 agent → 收集结论 → done 结案或唤醒继续。 */
-export async function runVerification(ctx, store, task, agent, save, emit) {
+export async function runVerification(ctx, store, task, agent, save, emit, options = {}) {
     const agents = ctx.get('agents');
     if (!verifyServiceReady(agents))
         return continueDirect(ctx, task, agent, save, emit);
@@ -139,32 +160,16 @@ export async function runVerification(ctx, store, task, agent, save, emit) {
     await disposeHandle(handle);
     task.verifyCount += 1;
     task.updatedAt = Date.now();
-    if (conclusion?.done === true) {
+    if (conclusion?.kind === 'pass') {
         concludeDone(ctx, task, agent, save, emit, conclusion);
+        return;
+    }
+    if (conclusion?.kind === 'advisory' && options.verifyAdvisorySilent !== false) {
+        concludeAdvisory(ctx, task, agent, save, emit, conclusion);
         return;
     }
     logVerifyContinue(ctx, task, agent, conclusion);
     continueWithConclusion(task, agent, save, conclusion, emit);
-}
-function parseConclusion(text) {
-    if (typeof text !== 'string' || text === '')
-        return undefined;
-    try {
-        const start = text.indexOf('{');
-        const end = text.lastIndexOf('}');
-        if (start === -1 || end === -1 || end <= start)
-            return undefined;
-        const parsed = JSON.parse(text.slice(start, end + 1));
-        if (parsed === null || typeof parsed !== 'object')
-            return undefined;
-        return {
-            done: parsed.done === true,
-            reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 200) : '',
-        };
-    }
-    catch {
-        return undefined;
-    }
 }
 // ── 重启恢复 ───────────────────────────────────────────────────────────────
 function resumeServiceReady(agents) {

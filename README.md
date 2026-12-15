@@ -79,8 +79,8 @@ dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 - `client.js` — 浏览器端：原生模型菜单内的一体化强度滑杆、`∞` 开启按钮、Canvas 星云水晶管、实时拖动预览与菜单重复行折叠。
 - `cordis.patch.yml` — DSH bundle 补丁。
 - `preview.png` — 普通档、刚开启、持续工作、独立打磨四种状态预览。
-- `test/` — 盲审门契约回归测试与客户端样式回归测试；当前共 18 项。`package.json` 中的版本为 `1.10.1`。
-- `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.14` 的 MIT 源码与本地补丁：完成度校验未通过时改用 `agent.steer(...)` 直接插话（校验失败降级路径相同）；同时修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
+- `test/` — 盲审门契约回归测试、客户端样式回归测试、完成度结论解析与自动跟踪幂等性回归测试；当前共 28 项。`package.json` 中的版本为 `1.10.2`。
+- `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.15` 的 MIT 源码与本地补丁：完成度校验区分 `pass` / `blocking` / `advisory`，只有阻塞项通过 `agent.steer(...)` 直接插话，可选打磨建议默认静默结案（可在设置关闭「静默可选建议」恢复严格提示），并兼容旧版完成度格式；自动跟踪按 `goalId` 幂等，任务结束后不会在后续 idle 中重新登记并重复催办；同时修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
 
 ## 开发检查
 

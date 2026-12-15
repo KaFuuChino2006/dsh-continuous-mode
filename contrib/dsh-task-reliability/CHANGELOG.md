@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.15] - 2026-12-15
+
+### 新增
+
+- 完成度校验支持 `pass` / `blocking` / `advisory` 三态结果；`advisory` 仅表示可选打磨建议，默认静默结案、不向主 agent 插话，`blocking` 仍直接 `steer` 继续修复，并兼容旧版 `{ done, reason }` 输出。
+- 新增 `verifyAdvisorySilent` 配置（默认开启）与设置页「静默可选建议」开关；关闭后可恢复对建议项严格插话。
+
+### 修复
+
+- 热重载时释放 `/task-reliability/api` 根路由并清理残留前缀，避免重复注册失败。
+- 记录静默建议事件时保留任务、原因和校验次数，但不增加自动继续轮数。
+- 修复自动跟踪的任务结束（done / failed / 暂停）后，每个会话 idle 都重新登记新任务、重新催办同一 goal 的问题：自动任务记录 `goalId`，仅跟踪 `active + armed` 的 goal；同一 goal 的终态任务不再重建，稍后创建的新 goal 仍可正常跟踪。
+
 ## [0.4.14] - 2026-12-13
 
 ### 变更

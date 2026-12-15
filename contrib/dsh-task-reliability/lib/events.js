@@ -49,32 +49,60 @@ function signalAborted(signal) {
     return signal !== undefined && signal !== null && signal.aborted === true;
 }
 // ── 自动跟踪 ───────────────────────────────────────────────────────────────
-function goalObjective(ctx, agent) {
+function goalView(ctx, agent) {
     try {
         const goals = ctx.get('goals');
         const view = goals?.get?.(agent);
-        if (view !== undefined && view !== null && typeof view === 'object') {
-            if (typeof view.objective === 'string' && view.objective !== '')
-                return view.objective;
-        }
+        if (view !== undefined && view !== null && typeof view === 'object')
+            return view;
     }
     catch {
         // ignore
     }
-    return '';
+    return undefined;
 }
-/** 自动跟踪：会话存在活动 goal 时保守登记。 */
+/** Legacy auto-tasks did not persist goalId: their creation time still scopes them to one goal. */
+function autoTaskBelongsToGoal(task, goal) {
+    if (typeof task.goalId === 'string' && task.goalId !== '')
+        return task.goalId === goal.id;
+    return typeof goal.createdAt === 'number' && typeof task.createdAt === 'number'
+        && task.createdAt >= goal.createdAt;
+}
+/**
+ * 自动跟踪：只为当前正在执行的原生 goal 登记一次。
+ * 已结束/暂停/阻塞或已解除自动续跑的 goal 不再登记；同一 goal 的终态任务
+ * （done/failed/paused 等）保留为幂等凭据，避免每个 idle 都换新任务重新催办。
+ */
 function maybeAutoTrack(agent, shared) {
     if (!shared.store.mode.tracking)
         return;
-    if (activeTaskOf(shared.store, agent.id) !== undefined)
+    const goal = goalView(shared.ctx, agent);
+    const goalId = typeof goal?.id === 'string' ? goal.id : '';
+    const active = activeTaskOf(shared.store, agent.id);
+    if (active !== undefined) {
+        // 兼容旧账本：给首次见到的活跃自动任务补上 goalId，便于终态后仍能去重。
+        if (active.source === 'auto' && active.goalId === undefined && goalId !== ''
+            && goal?.phase === 'active' && goal?.activation === 'armed'
+            && autoTaskBelongsToGoal(active, goal)) {
+            active.goalId = goalId;
+            shared.save();
+        }
         return;
-    const objective = goalObjective(shared.ctx, agent);
-    if (objective === '')
+    }
+    if (goal === undefined || goal === null || goal.phase !== 'active' || goal.activation !== 'armed')
+        return;
+    if (typeof goal.objective !== 'string' || goal.objective === '')
+        return;
+    if (goalId !== '' && shared.store.tasks.some((task) => task.sessionId === agent.id
+        && task.source === 'auto' && task.goalId === goalId))
+        return;
+    if (shared.store.tasks.some((task) => task.sessionId === agent.id && task.source === 'auto'
+        && autoTaskBelongsToGoal(task, goal)))
         return;
     const result = registerTask(shared.store, {
         sessionId: agent.id,
-        description: objective,
+        description: goal.objective,
+        goalId: goalId !== '' ? goalId : undefined,
         mode: shared.store.mode.verify ? 'verify' : 'direct',
         source: 'auto',
     });
@@ -288,7 +316,7 @@ async function handleStatus(agent, status, shared) {
     task.updatedAt = Date.now();
     shared.save();
     shared.ctx.logger?.info?.(`[dsh-task-reliability] 完成度校验触发（taskId=${task.id}，sessionId=${agent.id}，第 ${task.verifyCount + 1} 次）`);
-    return runVerification(shared.ctx, shared.store, task, agent, shared.save, shared.emit);
+    return runVerification(shared.ctx, shared.store, task, agent, shared.save, shared.emit, shared.options);
 }
 // ── 5. 思考重复检测（llm/stream 包装） ───────────────────────────────────
 /**
