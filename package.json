@@ -1,0 +1,50 @@
+{
+  "name": "dsh-continuous-mode",
+  "version": "1.7.2",
+  "description": "GPT-style persistent quality mode for DeepSeek Harness: a unified reasoning-strength slider and infinity button that transforms into a draggable starfield crystal tube only when enabled, with AI-decided on-demand activation, AI-authored goals, deeper reasoning effort, native Agent Teams collaboration, and an evidence-driven review-and-refinement loop.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KaFuuChino2006/dsh-continuous-mode.git"
+  },
+  "homepage": "https://github.com/KaFuuChino2006/dsh-continuous-mode#readme",
+  "bugs": {
+    "url": "https://github.com/KaFuuChino2006/dsh-continuous-mode/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "preview.png",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "continuous-mode",
+    "goal",
+    "agent-teams"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

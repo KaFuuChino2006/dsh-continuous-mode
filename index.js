@@ -1,0 +1,1299 @@
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+export const name = 'dsh-continuous-mode'
+export const inject = ['agents', 'goals', 'agentTeams', 'systemPrompt', 'webServer', 'tools']
+
+const API_PREFIX = '/continuous-mode/api-v2'
+const MAX_GOAL_ROUNDS = 128
+const MAX_BODY_BYTES = 16 * 1024
+const STATE_VERSION = 1
+const WORK_PHASE = 'work'
+const AUDIT_PHASE = 'audit'
+const AUDIT_OBJECTIVE_PREFIX = '独立复查与打磨：'
+const AUTO_ENABLE_TOOL = 'continuous_mode_enable'
+
+function objectiveDigest(objective) {
+  return createHash('sha256').update(objective, 'utf8').digest('hex').slice(0, 32)
+}
+
+const AUTO_ENABLE_POLICY = [
+  '## Persistent quality mode is available on demand (currently OFF)',
+  '',
+  'For this direct human request, decide whether the task genuinely needs sustained, multi-round quality work. If it does, you may turn Persistent quality mode ON yourself by calling the native `continuous_mode_enable` tool exactly once, with an outcome-focused objective you author. That also enables native Agent Teams collaboration for the session. Otherwise leave it OFF and answer normally.',
+  '',
+  '- Good fit: a substantial build, redesign, refactor, migration, debugging investigation, visual or document deliverable, or deep research/planning task that needs multiple concrete work cycles, real verification and refinement to reach a high bar.',
+  '- Bad fit: casual chat, a quick factual question, explanation, translation, tiny edit, one-shot command, status lookup, simple clarification, or a task already completed in this turn. Never enable it just because a message is long or contains strong wording.',
+  '- Never call `continuous_mode_enable` from a subagent or to create a goal for another session. Never enable it after the user switched it OFF manually in this session.',
+  '- When it is a good fit, call `continuous_mode_enable` before the substantive work and do not also call `create_goal` yourself: the tool enables the switch and creates the single native goal from the objective you pass. Then continue useful work in this same turn.',
+  '- The objective must state the durable outcome, important constraints and what a high-quality finished result means. Do not paste a vague or generic objective.',
+].join('\n')
+
+const TEAM_COLLAB_POLICY = '- Native Agent Teams collaboration is part of Persistent mode and remains ON for this session. For substantial work, use the shared team task board: record concrete deliverables, ownership, dependencies, write scopes and acceptance criteria; give independent review or verification items to fresh-context subagents, ask them to return evidence-backed findings, then track fixes and re-checks to completion. The root agent remains accountable for the final result. Do not create subagents or tasks merely for ceremony; small work can be done directly.'
+
+const SETUP_POLICY = [
+  '## Persistent quality mode — autonomous objective setup (ON, no goal yet)',
+  '',
+  'The user explicitly enabled Persistent quality mode, but there is no managed native goal yet. The plugin intentionally does not turn each user sentence into a goal. You decide whether sustained work is wanted and author the goal yourself.',
+  '',
+  '- During this direct human turn, read the recent conversation and the user\'s latest input as a whole. Infer the real durable outcome, constraints, quality bar and what "finished" should mean. When the user is asking for substantive work, use the native create_goal tool before ending this turn to create exactly ONE goal.',
+  '- Write the objective in your own words as a clear, outcome-focused brief that captures the real intent and the quality expected. Do not copy the raw user message, do not turn an aside or clarification into a goal, and do not write a generic meta-goal such as "set a goal" or "do your best".',
+  '- If the message is only casual conversation or a quick informational question, do not create a goal; answer it normally and leave Persistent mode ON, waiting. If a work request is too underspecified to define a sensible outcome, ask a focused clarifying question instead of inventing a goal.',
+  '- Once you create the goal, the native goal round driver automatically sends another work round whenever the agent becomes idle, provided the goal stays active and armed. Each round is another deep-work cycle.',
+  '- Work from evidence. Read the relevant implementation and artifacts before changing them, build an explicit acceptance checklist, and check assumptions against the live workspace rather than earlier narration.',
+  '- Optimize for depth, not volume. Trace root causes, cover important edge cases and interactions, keep changes focused, verify each meaningful change with real checks, and inspect the resulting behavior and output rather than trusting tool success alone.',
+  '- A first working version is only a checkpoint. Before finishing, critically review the whole result, actively look for omissions, weak details, regressions, rough edges and unverified claims, and fix what you find. Keep making progress across rounds while substantive improvements remain.',
+  '- Do not complete the goal just because basic checks pass, a subtask works, or the turn is getting long. Complete only when every requirement is met, verification is fresh, and no material improvement remains worth doing. Completion of this work goal starts a separate mandatory audit-and-refinement phase rather than switching the mode off.',
+  '- Equally, do not manufacture busywork, churn files, or prolong the goal after the quality bar is genuinely met. When the work meets that standard, mark the goal complete so the refinement audit can begin.',
+  TEAM_COLLAB_POLICY,
+  '- If a concrete blocker genuinely prevents useful progress, follow the goal tool policy and report it accurately. Stop conditions remain authoritative: an explicit user abort, model error, blocked goal or paused goal turns the switch off.',
+  '- The switch is controlled only by the user. Never call update_goal solely to turn persistent mode on or off.',
+].join('\n')
+
+const CONTINUOUS_POLICY = [
+  '## Persistent quality mode — deep work phase (active)',
+  '',
+  'The user explicitly enabled Persistent quality mode: a quality-first commitment to spend more reasoning and working time getting the details right, not merely to finish quickly. A native DSH goal is active and the built-in goal round driver sends another work round whenever the agent becomes idle. Each round is another work cycle.',
+  '',
+  '- Your objective is the durable outcome you are responsible for fulfilling. Take concrete, useful actions with tools each round instead of merely describing a plan, repeating finished work, or asking the user to say "continue".',
+  '- Work from evidence. Read the relevant implementation and artifacts before changing them, build an explicit acceptance checklist, and check assumptions against the live workspace rather than earlier narration.',
+  '- Optimize for depth, not volume. Trace root causes, cover important edge cases and interactions, keep changes focused, verify each meaningful change with real checks, and inspect the resulting behavior and output rather than trusting tool success alone.',
+  '- A first working version is only a checkpoint. Before finishing, critically review the whole result, actively look for omissions, weak details, regressions, rough edges and unverified claims, and fix what you find. Keep making progress across rounds while substantive improvements remain.',
+  '- Do not complete the goal just because basic checks pass, a subtask works, or the turn is getting long. Complete only when every requirement is met, verification is fresh, and no material improvement remains worth doing. Completion starts a separate mandatory audit-and-refinement phase rather than switching the mode off.',
+  '- Equally, do not manufacture busywork, churn files, or prolong the goal after the quality bar is genuinely met. When the work meets that standard, mark the work goal complete so the refinement audit can begin.',
+  TEAM_COLLAB_POLICY,
+  '- Ordinary user messages during this goal are feedback, new evidence, constraints or mid-course corrections. Treat them as part of the current work; do not rewrite or replace the objective merely because a new message arrived. Carry the relevant instructions into the current work and following rounds.',
+  '- Only when the user clearly replaces the desired outcome or materially redirects the goal should you update the objective yourself. Do this only during a direct human turn with the native update_goal action "edit", reframing it as a clear outcome-focused objective in your own words. Never rewrite it just to echo every sentence or record minor feedback. Automatic goal rounds cannot edit the objective; keep working toward the current one.',
+  '- If a concrete blocker genuinely prevents useful progress, follow the goal tool policy and report it accurately. Stop conditions remain authoritative: an explicit user abort, model error, blocked goal or paused goal turns the switch off.',
+  '- The switch is controlled only by the user. Never call update_goal solely to turn persistent mode on or off.',
+].join('\n')
+
+const AUDIT_POLICY = [
+  '## Persistent quality mode — evidence-driven review and refinement (active)',
+  '',
+  'The execution goal was marked complete. The switch is still ON and has opened this separate native quality goal. Treat that earlier completion as an untrusted claim and run the following closed loop. Do not merely restate the completion report.',
+  '',
+  '1. RECONSTRUCT THE ACCEPTANCE CONTRACT. Recover the original request, constraints, explicit preferences and examples, plus any important implied expectations. Write a compact acceptance checklist whose items can each be proved with concrete evidence. Include, where relevant: correctness and edge cases; interaction and visual hierarchy; alignment, spacing, contrast, typography, overflow and motion; accessibility; consistency with the surrounding product; maintainability and documentation.',
+  '2. INSPECT REAL OUTPUTS FIRST. Read the actual changed artifacts, then run them and inspect the real result: screenshots or renders for visual work, the real interactive flow for UI (including hover, drag, focus, keyboard, reduced-motion and dark/light themes when relevant), actual output samples for data or document work, and fresh exit codes plus the relevant portions of logs for code. Source code, a successful write, or an earlier narrator summary is not proof that the delivered experience is right.',
+  '3. GET AN INDEPENDENT VIEW. When the native `subagent` tool is available, start a genuinely fresh-context reviewer with `subagent` (not `subagent_fork`, which inherits your conclusions). Give it only the original user brief, acceptance criteria, artifact locations and how to run or inspect them; do not tell it what you concluded or where you think it is already good. Ask for a concise list of material defects and polish gaps, each with concrete evidence and a user-impact severity. Verify its findings yourself; discard false positives rather than following them blindly. If no fresh reviewer is available, restart from raw outputs and deliberately argue against your own implementation.',
+  '- USE THE SHARED TEAM BOARD. Persistent mode keeps native Agent Teams ON for this session. Put audit assignments, reviewer findings, fix tasks and re-verification evidence on the shared team task board; use fresh-context subagents for independent checks where available, and make the lead verify each finding before changing code. If a team tool is unavailable, keep the same evidence loop directly.',
+  '4. MAKE COMPARISONS AND RANK FINDINGS. For aesthetic or interaction work, compare at least two concrete candidates or before/after variants using the actual rendered result against the acceptance checklist rather than imagination. Rank findings: P0 broken/incorrect or misleading; P1 materially affects the core task, comprehension, usability, accessibility or requested fidelity; P2 worthwhile polish that clearly improves the experience; P3 speculation or subjective nitpick. Fix every P0/P1 and worthwhile P2. Explain or drop weak findings instead of churning files.',
+  '5. FIX, THEN RE-VERIFY THE SAME EVIDENCE. After each meaningful change, rerun the affected checks and inspect the new screenshot, interaction, output or log. Update the checklist and keep evidence for the final report. A passing unit test does not prove visual or interaction quality; a passing happy path does not prove edge cases. Check regressions in adjacent behavior and keep changes focused.',
+  '6. STOP ON EVIDENCE, NOT EXHAUSTION. Use another native goal round whenever a material issue or credible unverified risk remains. Complete this audit goal only when every checklist item is backed by fresh evidence, all material findings are fixed and re-verified, and no substantial improvement remains worth the user\'s time. If the work already meets the bar, prove that with concrete fresh evidence and finish without busywork. Completing the audit ends this persistent-mode session and restores settings automatically.',
+  '- If a concrete blocker prevents useful progress, report it accurately. Do not claim visual inspection from tests alone or success from an unread screenshot or log.',
+  '- New user messages during the audit are feedback and acceptance criteria. Incorporate them without abandoning the review for every sentence. If the user clearly requests a different substantive outcome that needs real new work, during a direct human turn use update_goal action "edit" to rewrite the objective in your own words; the plugin will treat that as active work and open a fresh audit after it. Never rewrite merely to echo wording or record minor feedback.',
+  '- Only the user controls the switch; never call update_goal merely to change its state.',
+].join('\n')
+
+const EFFORT_RANK = new Map([
+  ['off', 0],
+  ['none', 0],
+  ['minimal', 1],
+  ['low', 2],
+  ['medium', 3],
+  ['high', 4],
+  ['xhigh', 5],
+  ['max', 6],
+])
+
+function effortRank(effort) {
+  return effort == null ? -1 : EFFORT_RANK.get(String(effort).toLowerCase()) ?? -1
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message)
+    this.status = status
+  }
+}
+
+function errorText(error) {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+function textFromContent(content) {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim()
+}
+
+function userTextFromEvent(data) {
+  return textFromContent(data?.content) || textFromContent(data?.message?.content)
+}
+
+function validateSessionId(value) {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > 512) {
+    throw new HttpError(400, 'sessionId must be a non-empty string')
+  }
+  return value
+}
+
+function summary(goal) {
+  if (!goal) return null
+  return {
+    id: goal.id,
+    revision: goal.revision,
+    phase: goal.phase,
+    activation: goal.activation,
+    roundsStarted: goal.roundsStarted,
+    maxGoalRounds: goal.maxGoalRounds,
+  }
+}
+
+function auditObjectiveFor(objective) {
+  const text = typeof objective === 'string' ? objective.trim() : ''
+  if (!text) return ''
+  if (text.startsWith(AUDIT_OBJECTIVE_PREFIX)) return text
+  return `${AUDIT_OBJECTIVE_PREFIX}${text}`
+}
+
+function writeJson(response, status, value) {
+  if (response.writableEnded || response.destroyed) return
+  const body = JSON.stringify(value)
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
+  response.end(body)
+}
+
+async function readJsonBody(request) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'request body is too large')
+    chunks.push(buffer)
+  }
+  const text = Buffer.concat(chunks).toString('utf8').trim()
+  if (!text) throw new HttpError(400, 'request body must be a JSON object')
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new HttpError(400, 'request body is not valid JSON')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpError(400, 'request body must be a JSON object')
+  }
+  return parsed
+}
+
+/**
+ * Owns the enabled-session ledger and bridges it to native DSH goals.
+ * A record exists only while continuous mode is ON; the goal itself remains
+ * owned and persisted by the native goal plugin.
+ */
+export class ContinuousModeService {
+  constructor(ctx, options = {}) {
+    this.ctx = ctx
+    this.agents = ctx.agents
+    this.goals = ctx.goals
+    this.agentTeams = options.agentTeams ?? ctx.agentTeams ?? (typeof ctx.get === 'function' ? ctx.get('agentTeams') : undefined)
+    this.systemPrompt = ctx.systemPrompt
+    this.webServer = ctx.webServer
+    this.tools = options.tools ?? ctx.tools ?? (typeof ctx.get === 'function' ? ctx.get('tools') : undefined)
+    this.llm = options.llm ?? (typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm)
+    this.autoEnable = options.autoEnable !== false
+    this.autoToolRegistered = false
+    this.logger = console
+    this.stateDir = options.stateDir ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'continuous-mode')
+    this.stateFile = join(this.stateDir, 'state.json')
+    this.records = new Map()
+    this.suppressed = new Set()
+    this.pendingTeamRestores = new Set()
+    this.teamRestoreChains = new Map()
+    this.lastStops = new Map()
+    this.chains = new Map()
+    this.offFns = []
+    this.unregisterPrompt = undefined
+    this.unregisterHttp = undefined
+    this.unregisterTool = undefined
+    this.writeChain = Promise.resolve()
+    this.disposed = false
+    this.ready = Promise.resolve()
+  }
+
+  start() {
+    this.ready = this.loadState()
+      .catch((error) => {
+        this.logger.warn?.(`[continuous-mode] could not load saved state: ${errorText(error)}`)
+      })
+      .then(() => {
+        if (this.disposed) return
+        this.registerPrompt()
+        this.registerTool()
+        this.reconcileAll()
+      })
+
+    this.offFns.push(
+      this.ctx.on('goal/changed', (payload) => this.whenReady(() => this.onGoalChanged(payload))),
+      this.ctx.on('agent/created', (payload) => this.whenReady(() => this.onAgentCreated(payload))),
+      this.ctx.on('agent/status', (payload) => this.whenReady(() => this.onAgentStatus(payload))),
+      this.ctx.on('agent/error', (payload) => this.whenReady(() => this.onAgentError(payload))),
+      this.ctx.on('session/event', (session, event) => this.whenReady(() => this.onSessionEvent(session, event))),
+    )
+    this.registerHttp()
+  }
+
+  whenReady(fn) {
+    return this.ready
+      .then(() => {
+        if (this.disposed) return undefined
+        return fn()
+      })
+      .catch((error) => {
+        this.logger.warn?.(`[continuous-mode] event handling failed: ${errorText(error)}`)
+      })
+  }
+
+  registerPrompt() {
+    if (this.unregisterPrompt || this.disposed) return
+    this.unregisterPrompt = this.systemPrompt.section({
+      name: 'continuous-mode:policy',
+      order: this.systemPrompt.getSectionOrder('TOOL_GOAL') + 1,
+      retirement: 'The continuous-mode policy is no longer active.',
+      text: (context) => {
+        const agent = context?.agent
+        if (this.isDelegatedAgent(agent)) return ''
+        const id = agent?.id
+        const rec = id ? this.records.get(id) : undefined
+        if (!rec) return id && this.autoEnable && this.autoToolRegistered && !this.suppressed.has(id) ? AUTO_ENABLE_POLICY : ''
+        if (rec.phase === AUDIT_PHASE) return AUDIT_POLICY
+        return rec.goalId === undefined ? SETUP_POLICY : CONTINUOUS_POLICY
+      },
+    })
+  }
+
+  isDelegatedAgent(agent) {
+    const header = agent?.session?.header
+    if (!header) return false
+    if (header.origin === 'subagent') return true
+    return Number.isFinite(header.delegationDepth) && header.delegationDepth > 0
+  }
+
+  registerTool() {
+    if (this.unregisterTool || this.disposed || !this.tools || typeof this.tools.register !== 'function') {
+      if (!this.disposed) this.logger.warn?.('[continuous-mode] tools.register is unavailable; automatic enabling was not registered')
+      return
+    }
+    try {
+      const unregister = this.tools.register({
+        name: AUTO_ENABLE_TOOL,
+        description: 'Turn Persistent quality mode ON for this direct-human session and create its single native goal from an outcome-focused objective you author. Call this ONLY when the current user request is a genuinely complex, multi-step deliverable that benefits from extra autonomous work, verification and refinement. Do not call it for simple questions, small edits or after the user disabled the mode manually. This atomically enables the switch and creates the goal; do not call create_goal separately.',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            objective: {
+              type: 'string',
+              minLength: 8,
+              maxLength: 4000,
+              description: 'Outcome-focused goal in your own words: desired deliverable, constraints, quality bar and how completion should be judged.',
+            },
+          },
+          required: ['objective'],
+        },
+        host: 'independent',
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ok: { type: 'boolean' },
+              enabled: { type: 'boolean' },
+              goalId: { type: 'string' },
+              objective: { type: 'string' },
+              phase: { type: 'string' },
+              activation: { type: 'string' },
+              created: { type: 'boolean' },
+              message: { type: 'string' },
+            },
+            required: ['ok', 'enabled', 'goalId', 'objective', 'phase', 'activation', 'created', 'message'],
+          },
+          render: (_args, value) => [{ type: 'text', text: value?.message ?? 'Persistent quality mode enabled.' }],
+        },
+        execute: async (args, exec) => {
+          try {
+            const result = await this.enableAutomatically(exec?.agent, args?.objective)
+            return {
+              ok: true,
+              enabled: true,
+              goalId: result.goalId,
+              objective: result.objective,
+              phase: result.phase,
+              activation: result.activation,
+              created: result.created,
+              message: `${result.created ? 'Persistent quality mode is now ON and its native goal is created.' : 'Persistent quality mode is ON and its existing goal is active.'} Continue working on the objective now; do not call create_goal again for this request.`,
+            }
+          } catch (error) {
+            throw new Error(errorText(error))
+          }
+        },
+      })
+      this.unregisterTool = typeof unregister === 'function'
+        ? unregister
+        : typeof unregister?.dispose === 'function'
+          ? () => unregister.dispose()
+          : undefined
+      this.autoToolRegistered = true
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] could not register automatic enabling tool: ${errorText(error)}`)
+    }
+  }
+
+  registerHttp() {
+    if (!this.webServer || typeof this.webServer.register !== 'function') {
+      this.logger.warn?.('[continuous-mode] webServer.register is unavailable; composer toggle API was not registered')
+      return
+    }
+    const unregister = this.webServer.register({
+      kind: 'prefix',
+      path: API_PREFIX,
+      handler: (request, response) => this.handleHttp(request, response),
+    })
+    this.unregisterHttp = typeof unregister === 'function'
+      ? unregister
+      : typeof unregister?.dispose === 'function'
+        ? () => unregister.dispose()
+        : undefined
+  }
+
+  async loadState() {
+    let raw
+    try {
+      raw = await readFile(this.stateFile, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new Error('state.json contains invalid JSON')
+    }
+    const sessions = parsed?.version === STATE_VERSION && parsed.sessions && typeof parsed.sessions === 'object'
+      ? parsed.sessions
+      : {}
+    for (const [sessionId, saved] of Object.entries(sessions)) {
+      if (!sessionId || !saved || typeof saved !== 'object') continue
+      const rec = { phase: saved.phase === AUDIT_PHASE ? AUDIT_PHASE : WORK_PHASE }
+      if (typeof saved.goalId === 'string' && saved.goalId) rec.goalId = saved.goalId
+      if (saved.automatic === true) rec.automatic = true
+      if (saved.teamRestore === true) rec.teamRestore = true
+      if (typeof saved.auditDigest === 'string' && /^[0-9a-f]{32}$/.test(saved.auditDigest)) rec.auditDigest = saved.auditDigest
+      const restored = saved.effortRestore
+      if (
+        restored && typeof restored === 'object'
+        && typeof restored.provider === 'string' && restored.provider
+        && typeof restored.model === 'string' && restored.model
+        && typeof restored.target === 'string' && restored.target
+        && (restored.previousEffort === null || typeof restored.previousEffort === 'string')
+      ) {
+        rec.effortRestore = {
+          provider: restored.provider,
+          model: restored.model,
+          previousEffort: restored.previousEffort,
+          target: restored.target,
+        }
+      }
+      this.records.set(sessionId, rec)
+    }
+    if (parsed?.version === STATE_VERSION && Array.isArray(parsed.suppressed)) {
+      for (const sessionId of parsed.suppressed) {
+        if (typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 512) {
+          this.suppressed.add(sessionId)
+        }
+      }
+    }
+    // Recover sessions whose Team selection still needs to be put back after
+    // an interrupted OFF or plugin shutdown.
+    for (const [sessionId, rec] of Object.entries(sessions)) {
+      if (rec?.teamRestore === true) this.pendingTeamRestores.add(sessionId)
+    }
+    if (parsed?.version === STATE_VERSION && Array.isArray(parsed.teamRestores)) {
+      for (const sessionId of parsed.teamRestores) {
+        if (typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 512) {
+          this.pendingTeamRestores.add(sessionId)
+        }
+      }
+    }
+  }
+
+  async writeNow() {
+    const sessions = {}
+    for (const [sessionId, rec] of this.records) {
+      const saved = {}
+      if (rec.goalId) saved.goalId = rec.goalId
+      if (rec.phase === AUDIT_PHASE) saved.phase = AUDIT_PHASE
+      if (rec.automatic) saved.automatic = true
+      if (rec.teamRestore) saved.teamRestore = true
+      if (rec.auditDigest) saved.auditDigest = rec.auditDigest
+      if (rec.effortRestore) saved.effortRestore = { ...rec.effortRestore }
+      sessions[sessionId] = saved
+    }
+    const state = { version: STATE_VERSION, sessions }
+    if (this.suppressed.size) state.suppressed = [...this.suppressed]
+    if (this.pendingTeamRestores.size) state.teamRestores = [...this.pendingTeamRestores]
+    const payload = JSON.stringify(state, null, 2)
+    await mkdir(this.stateDir, { recursive: true })
+    const temp = `${this.stateFile}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+    await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600 })
+    await rename(temp, this.stateFile)
+  }
+
+  persist() {
+    const next = this.writeChain.catch(() => {}).then(() => this.writeNow())
+    this.writeChain = next
+    return next
+  }
+
+  queueSave() {
+    this.persist().catch((error) => {
+      this.logger.warn?.(`[continuous-mode] could not save state: ${errorText(error)}`)
+    })
+  }
+
+  /**
+   * Persistent mode asks the active model for its deepest supported reasoning
+   * effort while the switch is ON. This only changes per-session selection; it
+   * never edits profile defaults or forces an unsupported effort on a model.
+   */
+  async applyReasoningBoost(agent, rec) {
+    const model = agent?.model
+    if (!rec || !model || typeof model.current !== 'function' || typeof model.select !== 'function') return
+    let current
+    try {
+      current = model.current()
+    } catch {
+      return
+    }
+    if (!current?.provider || !current?.model) return
+
+    if (rec.effortRestore) {
+      const saved = rec.effortRestore
+      if (current.provider !== saved.provider || current.model !== saved.model) return
+      if (current.reasoningEffort === saved.target) return
+      try {
+        model.select({ provider: current.provider, model: current.model, reasoningEffort: saved.target })
+      } catch (error) {
+        this.logger.warn?.(`[continuous-mode] could not reapply reasoning effort: ${errorText(error)}`)
+      }
+      return
+    }
+    if (rec.effortChecked) return
+    rec.effortChecked = true
+    if (typeof this.llm?.resolveModelInfo !== 'function') return
+
+    let info
+    try {
+      info = await this.llm.resolveModelInfo(current.provider, current.model)
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] could not inspect reasoning efforts: ${errorText(error)}`)
+      return
+    }
+    // The user may have switched the session OFF or changed model while the
+    // capability lookup was in flight.
+    if (this.disposed || this.records.get(agent.id) !== rec) return
+    let latest
+    try {
+      latest = model.current()
+    } catch {
+      return
+    }
+    if (!latest || latest.provider !== current.provider || latest.model !== current.model) return
+
+    const effortIds = Array.isArray(info?.reasoning?.efforts)
+      ? info.reasoning.efforts
+        .map((item) => typeof item === 'string' ? item : item?.id)
+        .filter((item) => typeof item === 'string' && item.length > 0)
+      : []
+    let target
+    for (const id of effortIds) {
+      if (!target || effortRank(id) > effortRank(target)) target = id
+    }
+    if (!target) return
+    const effective = latest.reasoningEffort ?? info?.reasoning?.defaultEffort ?? effortIds[0]
+    if (effortRank(target) <= effortRank(effective)) return
+
+    const previousEffort = typeof latest.reasoningEffort === 'string' ? latest.reasoningEffort : null
+    try {
+      model.select({ provider: latest.provider, model: latest.model, reasoningEffort: target })
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] could not raise reasoning effort: ${errorText(error)}`)
+      return
+    }
+    if (this.disposed || this.records.get(agent.id) !== rec) {
+      // OFF raced with select(). Put the previous effort back if the session is
+      // still on the same route and our boosted value is present.
+      try {
+        const now = model.current()
+        if (now?.provider === latest.provider && now?.model === latest.model && now.reasoningEffort === target) {
+          const undo = { provider: latest.provider, model: latest.model }
+          if (previousEffort !== null) undo.reasoningEffort = previousEffort
+          model.select(undo)
+        }
+      } catch {}
+      return
+    }
+    rec.effortRestore = {
+      provider: latest.provider,
+      model: latest.model,
+      previousEffort,
+      target,
+    }
+  }
+
+  restoreReasoning(agent, rec) {
+    const saved = rec?.effortRestore
+    if (!saved) return
+    delete rec.effortRestore
+    delete rec.effortChecked
+    const model = agent?.model
+    if (!model || typeof model.current !== 'function' || typeof model.select !== 'function') return
+    try {
+      const current = model.current()
+      // Respect a model/effort the user chose manually while the switch was ON.
+      if (
+        !current
+        || current.provider !== saved.provider
+        || current.model !== saved.model
+        || current.reasoningEffort !== saved.target
+      ) return
+      const selection = { provider: saved.provider, model: saved.model }
+      if (saved.previousEffort !== null) selection.reasoningEffort = saved.previousEffort
+      const result = model.select(selection)
+      if (result && typeof result.catch === 'function') result.catch(() => {})
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] could not restore reasoning effort: ${errorText(error)}`)
+    }
+  }
+
+  /**
+   * Native Agent Teams uses one root-owned selection and a shared task board.
+   * Keep it ON for the lifetime of this plugin's active record. Only remember
+   * ownership when we actually changed the user's prior OFF selection.
+   */
+  async ensureTeam(agent, rec) {
+    if (!rec || this.isDelegatedAgent(agent)) return
+    if (typeof this.agentTeams?.isEnabled !== 'function' || typeof this.agentTeams?.setEnabled !== 'function') return
+    let enabled
+    try {
+      enabled = this.agentTeams.isEnabled(agent) === true
+    } catch (error) {
+      throw new Error(`could not inspect agent teamwork: ${errorText(error)}`)
+    }
+    if (enabled) return
+    if (!rec.teamRestore) {
+      rec.teamRestore = true
+      await this.persist()
+    }
+    if (this.records.get(agent.id) !== rec || this.disposed) return
+    try {
+      await this.agentTeams.setEnabled(agent, true)
+    } catch (error) {
+      throw new Error(`could not enable agent teamwork: ${errorText(error)}`)
+    }
+  }
+
+  queueTeamRestore(agent, sessionId) {
+    if (!agent || !this.pendingTeamRestores.has(sessionId)) return Promise.resolve(false)
+    const existing = this.teamRestoreChains.get(sessionId)
+    if (existing) return existing
+    const run = (async () => {
+      if (typeof this.agentTeams?.isEnabled !== 'function' || typeof this.agentTeams?.setEnabled !== 'function') return false
+      try {
+        // Always ask the native service to restore. It records the selection
+        // before flushing, so a failed earlier attempt can leave memory OFF
+        // while the persisted selection is still ON. Native setEnabled(false)
+        // is idempotent in memory and retries that flush without duplicating
+        // the team/mode event.
+        await this.agentTeams.setEnabled(agent, false)
+        if (this.agentTeams.isEnabled(agent) === true) throw new Error('native team selection is still enabled')
+      } catch (error) {
+        this.logger.warn?.(`[continuous-mode] could not restore agent teamwork: ${errorText(error)}`)
+        return false
+      }
+      this.pendingTeamRestores.delete(sessionId)
+      try {
+        await this.persist()
+      } catch (error) {
+        this.logger.warn?.(`[continuous-mode] could not save team restoration: ${errorText(error)}`)
+      }
+      // OFF then ON can race with the native persistence flush. If this session
+      // was re-enabled meanwhile, restore Team for its new active record.
+      const current = this.records.get(sessionId)
+      if (current) {
+        try {
+          await this.ensureTeam(agent, current)
+        } catch (error) {
+          this.setRecordError(sessionId, error)
+          return true
+        }
+        this.enqueueReconcile(agent)
+      }
+      return true
+    })().finally(() => {
+      if (this.teamRestoreChains.get(sessionId) === run) this.teamRestoreChains.delete(sessionId)
+    })
+    this.teamRestoreChains.set(sessionId, run)
+    return run
+  }
+
+  stopRecord(agent, sessionId, reason) {
+    const rec = this.records.get(sessionId)
+    if (!rec) return false
+    this.restoreReasoning(agent, rec)
+    if (rec.teamRestore) this.pendingTeamRestores.add(sessionId)
+    const stopped = this.disableRecord(sessionId, reason)
+    if (stopped && rec.teamRestore && agent) void this.queueTeamRestore(agent, sessionId)
+    return stopped
+  }
+
+  setRecordError(sessionId, error) {
+    const rec = this.records.get(sessionId)
+    if (!rec) return
+    rec.lastError = errorText(error)
+    this.logger.warn?.(`[continuous-mode] ${sessionId}: ${rec.lastError}`)
+  }
+
+  reconcileAll() {
+    for (const sessionId of [...this.pendingTeamRestores]) {
+      if (this.records.has(sessionId)) continue
+      const agent = this.agents.get(sessionId)
+      if (agent) void this.queueTeamRestore(agent, sessionId)
+    }
+    if (!this.records.size) return
+    for (const [sessionId, rec] of [...this.records]) {
+      if (rec.goalId === undefined && rec.phase !== AUDIT_PHASE) {
+        // A waiting session only starts from a human message, never from a
+        // goal round or an old system-generated turn.
+        continue
+      }
+      const agent = this.agents.get(sessionId)
+      if (agent) this.enqueueReconcile(agent)
+    }
+  }
+
+  onGoalChanged(payload) {
+    const agent = payload?.agent
+    const change = payload?.change
+    const rec = agent && this.records.get(agent.id)
+    if (!rec) return
+    if (rec.adjusting) return
+    const goal = this.goals.get(agent)
+    if (!goal) return
+    if (rec.goalId === undefined) {
+      // The model owns goal creation. An explicit ON only arms the plugin;
+      // the assistant creates its own native goal during a direct human turn.
+      if (goal.phase === 'complete') return
+      rec.goalId = goal.id
+      if (rec.phase === AUDIT_PHASE) rec.phase = WORK_PHASE
+      delete rec.auditDigest
+      delete rec.lastError
+      this.queueSave()
+    } else {
+      if (rec.goalId !== goal.id) return
+      if (rec.phase === AUDIT_PHASE && change?.operation === 'edit' && goal.phase !== 'complete') {
+        // A direct human turn may ask the model to edit the objective. New
+        // work means the audit is superseded and a fresh audit follows later.
+        rec.phase = WORK_PHASE
+        this.queueSave()
+      }
+    }
+    if (goal.phase === 'complete') {
+      if (rec.phase !== AUDIT_PHASE) {
+        // Work completion opens a fresh, clearly named refinement goal.
+        this.enqueueReconcile(agent)
+        return
+      }
+      this.stopRecord(agent, agent.id, 'goal-complete')
+      this.queueSave()
+      return
+    }
+    if (goal.phase === 'blocked' || goal.phase === 'paused') {
+      // A native pause/block is an intentional stop. Do not silently auto-enable
+      // this session again on a later request unless the user turns it on.
+      this.suppressAutomatic(agent.id)
+      this.stopRecord(agent, agent.id, `goal-${goal.phase}`)
+      this.queueSave()
+      return
+    }
+    // The native driver may disarm a still-active goal after a recoverable
+    // interruption. An explicit ON remains authoritative, so reconcile.
+    if (goal.phase === 'active' && goal.activation !== 'armed') {
+      this.enqueueReconcile(agent)
+    }
+  }
+
+  onAgentCreated(payload) {
+    const agent = payload?.agent
+    if (!agent) return
+    if (!this.records.has(agent.id)) {
+      // A lazy-loaded session can be the only owner of a durable Team restore
+      // after the switch already turned OFF. Re-attach the retry as soon as it
+      // becomes live; waiting for another status event would leave Teams ON.
+      if (this.pendingTeamRestores.has(agent.id)) void this.queueTeamRestore(agent, agent.id)
+      return
+    }
+    this.enqueueReconcile(agent)
+  }
+
+  onAgentStatus(payload) {
+    const agent = payload?.agent
+    if (!agent || payload?.status !== 'idle' || !this.records.has(agent.id)) return
+    this.enqueueReconcile(agent)
+  }
+
+  onAgentError(payload) {
+    const agent = payload?.agent
+    if (!agent || !this.records.has(agent.id)) return
+    // Native goal-round-driver disarms the goal on agent/error. Treat the
+    // interruption as a stop, otherwise an idle event would resume it.
+    const rec = this.records.get(agent.id)
+    this.pauseManagedGoal(agent, rec)
+    this.stopRecord(agent, agent.id, 'agent-error')
+    this.queueSave()
+  }
+
+  pauseManagedGoal(agent, rec) {
+    if (!agent || !rec || rec.goalId === undefined) return
+    try {
+      const goal = this.goals.get(agent)
+      if (goal && goal.id === rec.goalId && goal.phase === 'active') {
+        // Native GoalService requires an optimistic-concurrency ref.
+        rec.adjusting = true
+        let result
+        try {
+          result = this.goals.pause(agent, { id: goal.id, revision: goal.revision })
+        } finally {
+          delete rec.adjusting
+        }
+        Promise.resolve(result).catch(() => {})
+      }
+    } catch {}
+  }
+
+  onSessionEvent(session, event) {
+    const sessionId = session?.id
+    const rec = sessionId && this.records.get(sessionId)
+    if (!rec || !event) return
+    if (event.type === 'team/mode') {
+      // Teamwork is part of Persistent mode. If the native control is turned
+      // off mid-run, reconcile restores it and records the ownership needed
+      // to put the user's chosen value back when Persistent mode stops.
+      if (event.data?.enabled === false) {
+        const agent = this.agents.get(sessionId)
+        if (agent) this.enqueueReconcile(agent)
+      }
+      return
+    }
+    if (event.type === 'turn/end') {
+      const kind = event.data?.reason?.kind
+      if (kind && kind !== 'completed') {
+        // User aborts, model errors, token limits, blocked and interrupted
+        // turns all stop automatic continuation. Native pause/complete also
+        // arrive here as a completed turn, but their goal/changed handler
+        // has already switched continuous mode OFF in that case.
+        const agent = this.agents.get(sessionId)
+        this.suppressAutomatic(sessionId)
+        this.pauseManagedGoal(agent, rec)
+        this.stopRecord(agent, sessionId, kind === 'aborted' ? 'aborted' : 'interrupted')
+        this.queueSave()
+      }
+    }
+  }
+
+  disableRecord(sessionId, reason) {
+    const rec = this.records.get(sessionId)
+    if (!rec) return false
+    this.records.delete(sessionId)
+    this.lastStops.delete(sessionId)
+    this.lastStops.set(sessionId, { reason, at: Date.now() })
+    if (this.lastStops.size > 200) {
+      const oldest = this.lastStops.keys().next().value
+      if (oldest !== undefined) this.lastStops.delete(oldest)
+    }
+    return true
+  }
+
+  enqueueReconcile(agent) {
+    const sessionId = agent.id
+    const previous = this.chains.get(sessionId) ?? Promise.resolve()
+    const run = previous
+      .catch(() => {})
+      .then(() => this.reconcileInner(agent))
+      .catch((error) => {
+        this.setRecordError(sessionId, error)
+      })
+    this.chains.set(sessionId, run)
+    run.finally(() => {
+      if (this.chains.get(sessionId) === run) this.chains.delete(sessionId)
+    })
+    return run
+  }
+
+  async reconcileInner(agent) {
+    if (this.disposed) return
+    const sessionId = agent.id
+    const rec = this.records.get(sessionId)
+    if (!rec) return
+    await this.ensureTeam(agent, rec)
+    if (this.disposed || this.records.get(sessionId) !== rec) return
+    await this.applyReasoningBoost(agent, rec)
+    if (this.disposed || this.records.get(sessionId) !== rec) return
+
+    let goal = this.goals.get(agent)
+    if (goal && rec.goalId !== undefined && goal.id !== rec.goalId) {
+      // Another goal replaced the one this switch created. Do not hijack it.
+      this.suppressAutomatic(sessionId)
+      if (this.stopRecord(agent, sessionId, 'goal-replaced')) await this.persist().catch(() => {})
+      return
+    }
+    if (!goal && rec.goalId !== undefined) {
+      // The user or host removed the managed goal. Automatic resurrection
+      // would undo an explicit cancellation, so switch OFF instead.
+      this.suppressAutomatic(sessionId)
+      if (this.stopRecord(agent, sessionId, 'goal-removed')) await this.persist().catch(() => {})
+      return
+    }
+    if (!goal && rec.phase === AUDIT_PHASE && rec.goalId === undefined) {
+      if (this.stopRecord(agent, sessionId, 'goal-removed')) await this.persist().catch(() => {})
+      return
+    }
+
+    const pendingAudit = rec.phase === AUDIT_PHASE && rec.goalId === undefined
+    if (pendingAudit && goal) {
+      if (typeof rec.auditDigest === 'string' && objectiveDigest(goal.objective) === rec.auditDigest) {
+        // Our audit goal was created, but the response/id was not committed.
+        // Adopt it by exact objective instead of leaving the phase unresolved.
+        rec.goalId = goal.id
+        delete rec.auditDigest
+        delete rec.lastError
+        await this.persist().catch((error) => this.setRecordError(sessionId, error))
+        if (this.disposed || this.records.get(sessionId) !== rec) return
+      } else if (goal.phase !== 'complete') {
+        // A different non-complete goal appeared while preparing the audit: it
+        // is new execution work, not the audit goal. Return to work phase.
+        rec.phase = WORK_PHASE
+        rec.goalId = goal.id
+        delete rec.auditDigest
+        delete rec.lastError
+        await this.persist().catch((error) => this.setRecordError(sessionId, error))
+        if (this.disposed || this.records.get(sessionId) !== rec) return
+      }
+    }
+    if (rec.goalId === undefined && !pendingAudit) {
+      if (!goal || goal.phase === 'complete') {
+        // Explicit ON arms the switch, but the assistant authors the goal.
+        // Until it does, do not infer one from each human sentence.
+        if (rec.lastError) delete rec.lastError
+        await this.persist().catch((error) => this.setRecordError(sessionId, error))
+        return
+      }
+      // Adopt a non-complete native goal the assistant created while the
+      // switch was waiting.
+      rec.goalId = goal.id
+      if (rec.phase === AUDIT_PHASE) rec.phase = WORK_PHASE
+      delete rec.lastError
+      await this.persist().catch((error) => this.setRecordError(sessionId, error))
+      if (this.disposed || this.records.get(sessionId) !== rec) return
+    }
+
+    if (goal && goal.phase === 'complete') {
+      if (rec.phase === AUDIT_PHASE) {
+        if (rec.goalId === goal.id) {
+          if (this.stopRecord(agent, sessionId, 'goal-complete')) {
+            await this.persist().catch(() => {})
+          }
+          return
+        }
+        if (rec.goalId !== undefined) return
+        // No audit goal id yet: this is the completed work goal whose audit
+        // creation was interrupted. Its objective below lets us retry safely.
+      } else if (rec.goalId !== goal.id) {
+        return
+      }
+
+      // Work is complete, but the switch stays ON. Open a clearly prefixed
+      // independent audit/refinement goal to continue the same session's
+      // quality pass. Only completion of this fresh goal turns the mode off.
+      const auditObjective = auditObjectiveFor(goal.objective)
+      if (!auditObjective) {
+        if (this.stopRecord(agent, sessionId, 'empty-objective')) await this.persist().catch(() => {})
+        return
+      }
+      // Persist only a digest while creation is in flight. If the process dies
+      // after native Goal.create succeeds, an incoming refinement goal with
+      // this digest is adopted; the objective text never enters plugin state.
+      rec.auditDigest = objectiveDigest(auditObjective)
+      rec.phase = AUDIT_PHASE
+      delete rec.goalId
+      delete rec.lastError
+      await this.persist().catch((error) => this.setRecordError(sessionId, error))
+      if (this.disposed || this.records.get(sessionId) !== rec) return
+
+      let audit
+      rec.adjusting = true
+      try {
+        audit = await this.goals.create(agent, {
+          objective: auditObjective,
+          maxGoalRounds: MAX_GOAL_ROUNDS,
+        })
+      } finally {
+        delete rec.adjusting
+      }
+      if (!audit) throw new Error('native Goal.create returned no goal')
+      if (this.disposed) return
+      const current = this.records.get(sessionId)
+      if (current !== rec) {
+        // The user switched OFF while create() was in flight. Undo our audit
+        // goal without touching a goal someone else may have created since.
+        try {
+          const g = this.goals.get(agent)
+          if (g && g.id === audit.id && g.phase === 'active') {
+            await this.goals.pause(agent, { id: g.id, revision: g.revision })
+          }
+        } catch {}
+        return
+      }
+      current.goalId = audit.id
+      delete current.auditDigest
+      delete current.lastError
+      await this.persist().catch((error) => this.setRecordError(sessionId, error))
+      return
+    }
+
+    if (rec.goalId === undefined) rec.goalId = goal.id
+    let patch = {}
+    if (Number.isFinite(goal.maxGoalRounds) && Number.isFinite(goal.roundsStarted) && goal.roundsStarted >= goal.maxGoalRounds) {
+      patch.maxGoalRounds = Math.max(goal.maxGoalRounds, goal.roundsStarted) + MAX_GOAL_ROUNDS
+    }
+    // goal/changed fires synchronously inside edit/resume. Our own edits and
+    // deliberate resume of a paused goal must not be mistaken for a user
+    // pause or a native-driver block event.
+    rec.adjusting = true
+    try {
+      if (Object.keys(patch).length) {
+        goal = await this.goals.edit(agent, { id: goal.id, revision: goal.revision }, patch)
+        if (this.disposed || !this.records.has(sessionId)) return
+      }
+      if (!(goal.phase === 'active' && goal.activation === 'armed')) {
+        await this.goals.resume(agent, { id: goal.id, revision: goal.revision })
+        if (this.disposed) return
+        if (!this.records.has(sessionId)) {
+          // Toggled OFF while resume() was in flight.
+          try {
+            const g = this.goals.get(agent)
+            if (g && g.id === goal.id && g.phase === 'active') {
+              await this.goals.pause(agent, { id: g.id, revision: g.revision })
+            }
+          } catch {}
+          this.restoreReasoning(agent, rec)
+          return
+        }
+      }
+    } finally {
+      delete rec.adjusting
+    }
+    delete rec.lastError
+    await this.persist().catch((error) => this.setRecordError(sessionId, error))
+  }
+
+  async status(sessionId) {
+    await this.ready
+    const rec = this.records.get(sessionId)
+    const agent = this.agents.get(sessionId)
+    const goal = agent ? this.goals.get(agent) : undefined
+    const waiting = Boolean(
+      rec
+      && rec.phase !== AUDIT_PHASE
+      && (!goal || (goal.phase === 'complete' && rec.goalId === undefined)),
+    )
+    return {
+      sessionId,
+      enabled: Boolean(rec),
+      waiting,
+      phase: rec?.phase ?? null,
+      reasoningBoosted: Boolean(rec?.effortRestore),
+      goal: waiting || (rec?.phase === AUDIT_PHASE && rec.goalId === undefined) ? null : summary(goal),
+      lastError: rec?.lastError ?? null,
+      lastStop: rec ? null : this.lastStops.get(sessionId) ?? null,
+    }
+  }
+
+  suppressAutomatic(sessionId) {
+    if (!sessionId || this.suppressed.has(sessionId)) return false
+    this.suppressed.add(sessionId)
+    if (this.suppressed.size > 500) {
+      const oldest = this.suppressed.values().next().value
+      if (oldest !== undefined) this.suppressed.delete(oldest)
+    }
+    return true
+  }
+
+  async enableAutomatically(agent, rawObjective) {
+    await this.ready
+    if (this.disposed) throw new HttpError(503, 'continuous mode service is stopping')
+    if (!this.autoEnable) throw new HttpError(409, 'automatic enabling is disabled in this installation')
+    if (!agent?.id) throw new HttpError(409, 'continuous_mode_enable is only available inside a direct session agent')
+    if (this.isDelegatedAgent(agent)) throw new HttpError(409, 'continuous_mode_enable cannot be called by a delegated subagent')
+    const sessionId = agent.id
+    if (this.suppressed.has(sessionId)) {
+      throw new HttpError(409, 'the user switched Persistent mode OFF manually in this session; keep it OFF and complete the request normally')
+    }
+    const objective = typeof rawObjective === 'string' ? rawObjective.trim() : ''
+    if (objective.length < 8 || objective.length > 4000) {
+      throw new HttpError(400, 'objective must be a self-authored, outcome-focused brief between 8 and 4000 characters')
+    }
+
+    const existing = this.records.get(sessionId)
+    if (existing?.goalId !== undefined) {
+      const goal = this.goals.get(agent)
+      if (goal && goal.id === existing.goalId && goal.phase !== 'complete') {
+        await this.enqueueReconcile(agent)
+        return {
+          goalId: goal.id,
+          objective: goal.objective ?? objective,
+          phase: goal.phase,
+          activation: goal.activation,
+          created: false,
+        }
+      }
+    }
+
+    const startedHere = !existing
+    if (startedHere) {
+      await this.setEnabled(sessionId, true, { origin: 'auto' })
+    }
+    const rec = this.records.get(sessionId)
+    if (!rec) throw new HttpError(409, 'Persistent mode did not remain enabled')
+    try {
+      let goal = this.goals.get(agent)
+      let created = false
+      if (goal && goal.phase !== 'complete') {
+        // The assistant may already have created a goal during this turn.
+        if (rec.goalId !== goal.id) {
+          rec.goalId = goal.id
+          delete rec.lastError
+          await this.persist()
+        }
+      } else {
+        rec.adjusting = true
+        try {
+          goal = await this.goals.create(agent, {
+            objective,
+            maxGoalRounds: MAX_GOAL_ROUNDS,
+          })
+        } finally {
+          delete rec.adjusting
+        }
+        if (!goal) throw new Error('native Goal.create returned no goal')
+        if (this.disposed || this.records.get(sessionId) !== rec) {
+          try {
+            const live = this.goals.get(agent)
+            if (live && live.id === goal.id && live.phase === 'active') {
+              await this.goals.pause(agent, { id: live.id, revision: live.revision })
+            }
+          } catch {}
+          throw new HttpError(409, 'Persistent mode was switched OFF before its goal could be armed')
+        }
+        rec.goalId = goal.id
+        delete rec.lastError
+        await this.persist()
+        created = true
+      }
+      await this.enqueueReconcile(agent)
+      const live = this.goals.get(agent) ?? goal
+      return {
+        goalId: live.id,
+        objective: live.objective ?? objective,
+        phase: live.phase,
+        activation: live.activation,
+        created,
+      }
+    } catch (error) {
+      if (startedHere && this.records.get(sessionId) === rec) {
+        this.stopRecord(agent, sessionId, 'auto-enable-failed')
+        await this.persist().catch(() => {})
+      }
+      throw error
+    }
+  }
+
+  async setEnabled(sessionId, enabled, options = {}) {
+    await this.ready
+    if (this.disposed) throw new HttpError(503, 'continuous mode service is stopping')
+    const agent = this.agents.get(sessionId)
+    const origin = options.origin === 'auto' ? 'auto' : 'manual'
+    if (enabled) {
+      if (!agent) throw new HttpError(404, 'session is not active')
+      if (origin === 'auto' && (!this.autoEnable || this.isDelegatedAgent(agent) || this.suppressed.has(sessionId))) {
+        throw new HttpError(409, 'automatic enabling is not allowed in this session')
+      }
+      let changed = false
+      if (origin === 'manual' && this.suppressed.delete(sessionId)) changed = true
+      this.lastStops.delete(sessionId)
+      let rec = this.records.get(sessionId)
+      if (!rec) {
+        rec = { phase: WORK_PHASE }
+        if (origin === 'auto') rec.automatic = true
+        this.records.set(sessionId, rec)
+        changed = true
+      }
+      if (this.pendingTeamRestores.delete(sessionId)) changed = true
+      if (changed) {
+        try {
+          await this.persist()
+        } catch (error) {
+          if (origin === 'auto') this.records.delete(sessionId)
+          throw new HttpError(500, `could not persist continuous mode: ${errorText(error)}`)
+        }
+      }
+      try {
+        await this.ensureTeam(agent, rec)
+      } catch (error) {
+        if (this.records.get(sessionId) === rec) {
+          this.stopRecord(agent, sessionId, 'team-enable-failed')
+          await this.persist().catch(() => {})
+        }
+        throw new HttpError(500, errorText(error))
+      }
+      await this.enqueueReconcile(agent)
+      return this.status(sessionId)
+    }
+
+    const rec = this.records.get(sessionId)
+    let changed = false
+    if (origin === 'manual' && this.suppressAutomatic(sessionId)) changed = true
+    if (rec) {
+      // Restore the user's own reasoning setting immediately; do not leave it
+      // raised if a native pause or state write below takes time.
+      this.stopRecord(agent, sessionId, origin === 'auto' ? 'auto-disabled' : 'disabled')
+      changed = true
+    }
+    if (changed) {
+      try {
+        await this.persist()
+      } catch (error) {
+        this.logger.warn?.(`[continuous-mode] could not save disabled state: ${errorText(error)}`)
+      }
+      if (rec && agent) {
+        await this.queueTeamRestore(agent, sessionId)
+        try {
+          const goal = this.goals.get(agent)
+          if (goal && rec.goalId !== undefined && goal.id === rec.goalId && goal.phase === 'active') {
+            await this.goals.pause(agent, { id: goal.id, revision: goal.revision })
+          }
+        } catch (error) {
+          this.logger.warn?.(`[continuous-mode] could not pause the managed goal: ${errorText(error)}`)
+        }
+      }
+    }
+    return this.status(sessionId)
+  }
+
+  async handleHttp(request, response) {
+    try {
+      const url = new URL(request.url ?? '/', 'http://dsh.internal')
+      const path = url.pathname
+      if (path === `${API_PREFIX}/status`) {
+        if (request.method !== 'GET') {
+          response.setHeader?.('allow', 'GET')
+          throw new HttpError(405, 'method not allowed')
+        }
+        const sessionId = validateSessionId(url.searchParams.get('sessionId'))
+        writeJson(response, 200, { ok: true, state: await this.status(sessionId) })
+        return
+      }
+      if (path === `${API_PREFIX}/toggle`) {
+        if (request.method !== 'POST') {
+          response.setHeader?.('allow', 'POST')
+          throw new HttpError(405, 'method not allowed')
+        }
+        if (request.headers?.['x-continuous-mode'] !== 'toggle') {
+          throw new HttpError(403, 'missing same-origin request header')
+        }
+        const body = await readJsonBody(request)
+        const sessionId = validateSessionId(body.sessionId)
+        if (typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled must be a boolean')
+        const state = await this.setEnabled(sessionId, body.enabled)
+        writeJson(response, 200, { ok: true, state })
+        return
+      }
+      throw new HttpError(404, 'not found')
+    } catch (error) {
+      const status = error instanceof HttpError ? error.status : 500
+      if (!(error instanceof HttpError)) {
+        this.logger.warn?.(`[continuous-mode] HTTP request failed: ${errorText(error)}`)
+      }
+      writeJson(response, status, { ok: false, error: error instanceof HttpError ? error.message : 'internal error' })
+    }
+  }
+
+  dispose() {
+    if (this.disposed) return
+    this.disposed = true
+    for (const off of this.offFns.splice(0)) {
+      try {
+        if (typeof off === 'function') off()
+        else off?.dispose?.()
+      } catch (error) {
+        this.logger.warn?.(`[continuous-mode] listener cleanup failed: ${errorText(error)}`)
+      }
+    }
+    try {
+      this.unregisterPrompt?.()
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] prompt cleanup failed: ${errorText(error)}`)
+    }
+    try {
+      this.unregisterHttp?.()
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] HTTP cleanup failed: ${errorText(error)}`)
+    }
+    try {
+      this.unregisterTool?.()
+    } catch (error) {
+      this.logger.warn?.(`[continuous-mode] tool cleanup failed: ${errorText(error)}`)
+    }
+    this.unregisterPrompt = undefined
+    this.unregisterHttp = undefined
+    this.unregisterTool = undefined
+  }
+}
+
+const activeServices = new WeakMap()
+
+export function apply(ctx) {
+  const previous = activeServices.get(ctx)
+  if (previous) {
+    try {
+      previous.dispose()
+    } catch {}
+  }
+  const service = new ContinuousModeService(ctx)
+  activeServices.set(ctx, service)
+  // Cordis owns effect cleanup. A raw ctx.on('dispose') is not a substitute:
+  // without an effect disposer the prefix route survives a hot reload.
+  ctx.effect(() => {
+    service.start()
+    return () => {
+      if (activeServices.get(ctx) === service) {
+        service.dispose()
+        activeServices.delete(ctx)
+      }
+    }
+  })
+}
