@@ -16,7 +16,26 @@ DeepSeek Harness 的 GPT 风格「持续模式 / 持续质量模式」插件。�
 dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 ```
 
-也可以从 [最新 GitHub Release](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/latest/download/dsh-continuous-mode.tgz) 下载打包好的 `dsh-continuous-mode.tgz` 安装。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
+也可以从 [GitHub Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.11.0](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/download/v1.11.0/dsh-continuous-mode-1.11.0.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
+
+## 更新
+
+插件不会自行覆盖本机文件。已经安装的用户更新到最新 `main`：
+
+```sh
+dsh plugin --profile desktop update dsh-continuous-mode
+```
+
+Web / CLI 用户把 `desktop` 换成实际使用的 profile 名称，例如 `web`。更新完成后完全退出并重新打开 DSH（Web / CLI 重启对应的 `dsh web` 进程）。只安装主插件即可获得本次界面简化；随 Release 附带的 `dsh-task-reliability-<版本>.tgz` 是配套可靠性补丁的独立打包，不参与主插件的自动更新。
+
+如果 GitHub 源的旧版本没有随 `update` 前进，可以先卸载再重新安装：
+
+```sh
+dsh plugin --profile desktop remove dsh-continuous-mode
+dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
+```
+
+也可以在 [Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载指定版本的 `dsh-continuous-mode-<版本>.tgz` 后，用 `dsh plugin --profile desktop add <本地 tgz 路径或下载地址>` 安装。更新后打开模型菜单并开启持续模式：旧版下方的阶段、耗时、审查与配套诊断面板已移除，开启状态下只显示「暂停」或「继续」按钮。
 
 ## 界面与操作
 
