@@ -23,7 +23,8 @@
     "cordis.patch.yml",
     "README.md",
     "preview.png",
-    "LICENSE"
+    "LICENSE",
+    "contrib"
   ],
   "keywords": [
     "dsh-plugin",

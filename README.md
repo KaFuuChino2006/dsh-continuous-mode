@@ -80,6 +80,7 @@ dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 - `cordis.patch.yml` — DSH bundle 补丁。
 - `preview.png` — 普通档、刚开启、持续工作、独立打磨四种状态预览。
 - `test/` — 盲审门契约回归测试与客户端样式回归测试；当前共 18 项。`package.json` 中的版本为 `1.10.1`。
+- `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.14` 的 MIT 源码与本地补丁：完成度校验未通过时改用 `agent.steer(...)` 直接插话（校验失败降级路径相同）；同时修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
 
 ## 开发检查
 
