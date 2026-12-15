@@ -8,6 +8,188 @@ window.__ModuleLoader__.load({
     const CHIP_STYLE_ID = 'dsh-continuous-mode-chip-style'
     const POLL_INTERVAL_MS = 3000
     const HIDDEN_POLL_INTERVAL_MS = 5000
+    const CRYSTAL_TAU = Math.PI * 2
+
+    // The tube uses the same deterministic star populations as the promo film.
+    // They are drawn at device-pixel resolution onto a tiny live canvas instead
+    // of approximating the scene with CSS gradients and DOM particles.
+    let crystalSeed = 0xC0FFEE
+    const crystalRandom = () => {
+      crystalSeed = (Math.imul(crystalSeed, 1664525) + 1013904223) >>> 0
+      return crystalSeed / 4294967296
+    }
+    const CRYSTAL_DUST = Array.from({ length: 58 }, (_, i) => ({
+      u: crystalRandom(),
+      v: crystalRandom(),
+      r: 0.75 + crystalRandom() * 1.55,
+      dir: i % 2 ? 1 : -1,
+      speed: 0.018 + crystalRandom() * 0.043,
+      tw: 1.6 + crystalRandom() * 3.6,
+      ph: crystalRandom() * CRYSTAL_TAU,
+      tint: crystalRandom() > 0.72 ? 1 : 0,
+      glint: i % 13 === 0,
+    }))
+    const CRYSTAL_BOKEH = Array.from({ length: 9 }, (_, i) => ({
+      u: crystalRandom(),
+      v: 0.22 + crystalRandom() * 0.56,
+      r: 0.10 + crystalRandom() * 0.13,
+      dir: i % 2 ? -1 : 1,
+      speed: 0.010 + crystalRandom() * 0.021,
+      ph: crystalRandom() * CRYSTAL_TAU,
+      tint: i % 3 === 0 ? 1 : 0,
+    }))
+
+    function crystalMod01(value) {
+      return value - Math.floor(value)
+    }
+
+    function paintCrystalGlass(g, width, height, time) {
+      if (!g || width <= 0 || height <= 0) return
+      const W = width
+      const H = height
+      const radius = H / 2
+      const top = 0
+      const cy = H / 2
+      const x = 0
+      const railW = W
+      const rr = (rx, ry, rw, rh, r) => {
+        g.beginPath()
+        g.roundRect(rx, ry, rw, rh, Math.max(0, Math.min(r, Math.abs(rw) / 2, Math.abs(rh) / 2)))
+      }
+      const fillRR = (rx, ry, rw, rh, r, fill) => {
+        rr(rx, ry, rw, rh, r)
+        g.fillStyle = fill
+        g.fill()
+      }
+      const circle = (cx, cy0, r, fill, stroke = null, lineWidth = 1) => {
+        g.beginPath()
+        g.arc(cx, cy0, r, 0, CRYSTAL_TAU)
+        if (fill) {
+          g.fillStyle = fill
+          g.fill()
+        }
+        if (stroke) {
+          g.strokeStyle = stroke
+          g.lineWidth = lineWidth
+          g.stroke()
+        }
+      }
+      const blob = (bx, by, rx, ry, color, alpha) => {
+        g.save()
+        g.translate(bx, by)
+        g.scale(1, ry / rx)
+        const gradient = g.createRadialGradient(0, 0, 0, 0, 0, rx)
+        gradient.addColorStop(0, `rgba(${color[0]},${color[1]},${color[2]},${alpha})`)
+        gradient.addColorStop(0.55, `rgba(${color[0]},${color[1]},${color[2]},${alpha * 0.54})`)
+        gradient.addColorStop(1, `rgba(${color[0]},${color[1]},${color[2]},0)`)
+        g.fillStyle = gradient
+        g.beginPath()
+        g.arc(0, 0, rx, 0, CRYSTAL_TAU)
+        g.fill()
+        g.restore()
+      }
+
+      g.save()
+      g.clearRect(0, 0, W, H)
+      rr(0, 0, W, H, radius)
+      g.clip()
+
+      const glassBase = g.createLinearGradient(x, cy, x + railW, cy)
+      glassBase.addColorStop(0, '#4A278B')
+      glassBase.addColorStop(0.22, '#653DB2')
+      glassBase.addColorStop(0.46, '#8056CB')
+      glassBase.addColorStop(0.58, '#7449BD')
+      glassBase.addColorStop(0.78, '#6036A9')
+      glassBase.addColorStop(1, '#5B32A4')
+      g.fillStyle = glassBase
+      g.fillRect(0, 0, W, H)
+
+      const inner = g.createLinearGradient(x, top, x + railW, top + H)
+      inner.addColorStop(0, 'rgba(176,129,255,.19)')
+      inner.addColorStop(0.36, 'rgba(205,166,255,.12)')
+      inner.addColorStop(0.72, 'rgba(128,110,255,.08)')
+      inner.addColorStop(1, 'rgba(45,25,105,.16)')
+      g.fillStyle = inner
+      g.fillRect(x, top, railW, H)
+
+      for (const cloud of CRYSTAL_BOKEH) {
+        const travel = railW + H * 1.5
+        const bx = x - H * 0.75 + crystalMod01(cloud.u + cloud.dir * cloud.speed * time) * travel
+        const by = cy + (cloud.v - 0.5) * H * 0.64 + Math.sin(time * 0.64 + cloud.ph) * H * 0.035
+        const br = cloud.r * railW
+        blob(bx, by, br, br * 0.72, cloud.tint ? [186, 207, 255] : [224, 187, 255], cloud.tint ? 0.115 : 0.09)
+      }
+
+      // Keep the stardust legible when the menu-sized tube is only 34px tall.
+      const dustScale = Math.max(0.54, H / 74)
+      const innerTravel = railW - H * 1.15
+      for (const star of CRYSTAL_DUST) {
+        const u = crystalMod01(star.u + star.dir * star.speed * time)
+        const sx = x + H * 0.56 + u * innerTravel
+        const sy = cy + (star.v - 0.5) * H * 0.62 + Math.sin(time * 0.9 * star.dir + star.ph) * H * 0.014
+        const edge = Math.min(1, u / 0.055, (1 - u) / 0.055)
+        const twinkle = 0.5 + 0.5 * Math.sin(time * star.tw + star.ph)
+        const alpha = (0.24 + 0.62 * twinkle) * edge
+        const rad = star.r * dustScale
+        const color = star.tint ? '#D7DCFF' : '#FFFFFF'
+        g.save()
+        g.globalAlpha = alpha
+        if (star.glint) {
+          const gr = Math.max(2, rad * 3.4)
+          const glow = g.createRadialGradient(sx, sy, 0, sx, sy, gr)
+          glow.addColorStop(0, 'rgba(255,255,255,.48)')
+          glow.addColorStop(1, 'rgba(255,255,255,0)')
+          g.fillStyle = glow
+          g.beginPath()
+          g.arc(sx, sy, gr, 0, CRYSTAL_TAU)
+          g.fill()
+          g.strokeStyle = color
+          g.lineWidth = Math.max(0.62, rad * 0.72)
+          g.lineCap = 'round'
+          g.beginPath()
+          g.moveTo(sx - gr * 0.82, sy)
+          g.lineTo(sx + gr * 0.82, sy)
+          g.moveTo(sx, sy - gr * 0.64)
+          g.lineTo(sx, sy + gr * 0.64)
+          g.stroke()
+        }
+        circle(sx, sy, rad, color)
+        g.restore()
+      }
+
+      const sweepX = x - railW * 0.35 + crystalMod01(time * 0.115) * railW * 1.7
+      const sheen = g.createLinearGradient(sweepX - H * 1.55, 0, sweepX + H * 1.55, 0)
+      sheen.addColorStop(0, 'rgba(255,255,255,0)')
+      sheen.addColorStop(0.46, 'rgba(236,223,255,.105)')
+      sheen.addColorStop(0.55, 'rgba(255,255,255,.15)')
+      sheen.addColorStop(0.68, 'rgba(255,255,255,.04)')
+      sheen.addColorStop(1, 'rgba(255,255,255,0)')
+      g.fillStyle = sheen
+      g.fillRect(x, top, railW, H)
+
+      const highlight = g.createLinearGradient(x, 0, x + railW, 0)
+      highlight.addColorStop(0, 'rgba(255,255,255,.05)')
+      highlight.addColorStop(0.16, 'rgba(255,255,255,.55)')
+      highlight.addColorStop(0.47, 'rgba(255,255,255,.24)')
+      highlight.addColorStop(0.77, 'rgba(255,255,255,.12)')
+      highlight.addColorStop(1, 'rgba(255,255,255,.06)')
+      fillRR(x + H * 0.16, top + H * 0.085, railW - H * 0.32, H * 0.105, H * 0.055, highlight)
+
+      const volume = g.createLinearGradient(0, top, 0, top + H)
+      volume.addColorStop(0, 'rgba(255,255,255,.08)')
+      volume.addColorStop(0.22, 'rgba(255,255,255,0)')
+      volume.addColorStop(0.64, 'rgba(24,9,67,0)')
+      volume.addColorStop(1, 'rgba(19,7,55,.36)')
+      g.fillStyle = volume
+      g.fillRect(x, top, railW, H)
+
+      // A single capsule-shaped rim; no internal edges or moving gradients.
+      g.strokeStyle = 'rgba(48,20,108,.38)'
+      g.lineWidth = 1.15
+      rr(0.575, 0.575, W - 1.15, H - 1.15, Math.max(0, radius - 0.575))
+      g.stroke()
+      g.restore()
+    }
 
     // GPT Persistent mode styling: a quiet, native-looking neutral pill that
     // keeps a miniature reasoning slider inside it. When enabled the slider
@@ -604,8 +786,8 @@ window.__ModuleLoader__.load({
 .dsh-continuous-chip--menu[data-continuous-mode="on"] .dsh-continuous-chip__rail .dsh-continuous-chip__track,
 .dsh-continuous-chip--menu[data-continuous-mode="on"][data-continuous-dragging="true"] .dsh-continuous-chip__rail .dsh-continuous-chip__track{
   width:100%;
-  background:#2b125e;
-  box-shadow:inset 0 0 0 1px rgba(50,21,112,.38),inset 0 1px 2px rgba(11,2,42,.44),0 2px 6px rgba(68,35,141,.22);
+  background:linear-gradient(90deg,#4A278B 0%,#653DB2 22%,#8056CB 46%,#7449BD 58%,#6036A9 78%,#5B32A4 100%);
+  box-shadow:0 4px 12px rgba(65,27,148,.30),inset 0 0 0 1px rgba(50,21,112,.30);
 }
 
 .dsh-continuous-chip__fill{
@@ -719,7 +901,7 @@ window.__ModuleLoader__.load({
 .dsh-continuous-chip--menu[data-continuous-mode="on"] .dsh-continuous-chip__rail .dsh-continuous-chip__knob{
   color:#6438bc;
   background:linear-gradient(180deg,#fff 0%,#fefdff 68%,#f2ecff 100%);
-  box-shadow:0 1px 3px rgba(21,7,58,.44),0 0 0 1px rgba(255,255,255,.34),0 0 8px rgba(207,178,255,.24),inset 0 1px 0 rgba(255,255,255,.98);
+  box-shadow:0 2px 10px rgba(40,17,98,.36),0 0 0 1px rgba(76,41,155,.17),inset 0 1px 0 rgba(255,255,255,.96);
 }
 .dsh-continuous-chip--menu[data-continuous-dragging="true"] .dsh-continuous-chip__rail .dsh-continuous-chip__knob{
   transition:color .1s ease,box-shadow .16s ease,background-color .16s ease;
@@ -780,6 +962,29 @@ window.__ModuleLoader__.load({
   pointer-events:none;
 }
 
+/* The 34px menu tube is the promo film's vector scene scaled down and rendered
+   at device resolution. CSS clouds stay as a fallback for non-canvas hosts. */
+.dsh-continuous-chip__rail .dsh-continuous-chip__cosmos,
+.dsh-continuous-chip__rail .dsh-continuous-chip__glass{display:none}
+.dsh-continuous-chip--menu .dsh-continuous-chip__rail .dsh-continuous-chip__crystal-canvas{
+  position:absolute;
+  z-index:3;
+  inset:0;
+  display:block;
+  width:100%;
+  height:100%;
+  box-sizing:border-box;
+  border-radius:inherit;
+  pointer-events:none;
+  opacity:0;
+  transition:opacity .12s linear;
+}
+.dsh-continuous-chip--menu[data-continuous-mode="on"] .dsh-continuous-chip__rail .dsh-continuous-chip__crystal-canvas{opacity:1}
+.dsh-continuous-chip--menu[data-continuous-preview="ordinary"][data-continuous-dragging="true"] .dsh-continuous-chip__rail .dsh-continuous-chip__crystal-canvas{
+  opacity:0;
+  transition:none;
+}
+
 @media (prefers-color-scheme:dark){
   .dsh-continuous-chip.dsh-continuous-chip--menu{--cm-ink:#8eb8ff;--cm-ink-hover:#b0ceff;--cm-subtitle:#a7aabc;--cm-focus:#8eb8ff;background:transparent!important}
   .dsh-continuous-chip.dsh-continuous-chip--menu[data-continuous-mode="on"]{--cm-ink:#d0b3ff;--cm-ink-hover:#e1d0ff;--cm-subtitle:#b3a2d2;--cm-focus:#c8a5ff;background:transparent!important}
@@ -832,6 +1037,7 @@ window.__ModuleLoader__.load({
         menuSubtitleDragging: '松手应用这个推理强度',
         menuSubtitleApplying: '正在应用推理强度…',
         providerDefault: '默认',
+        effortOff: '关闭思考',
         triggerWork: '持续',
         triggerAudit: '打磨',
         offTitle: '开启持续模式：由 AI 自己理解任务并设定目标，以更高推理档位持续完善，再独立复查打磨。也可以直接拖动开关',
@@ -865,6 +1071,7 @@ window.__ModuleLoader__.load({
         menuSubtitleDragging: 'Release to apply this effort',
         menuSubtitleApplying: 'Applying reasoning effort…',
         providerDefault: 'Default',
+        effortOff: 'Off',
         triggerWork: 'Persistent',
         triggerAudit: 'Polish',
         offTitle: 'Turn on Persistent mode: the assistant defines its own goal from your task, works deeply at a higher reasoning effort, then runs an independent audit and polish pass. You can also drag the switch directly',
@@ -1024,12 +1231,10 @@ window.__ModuleLoader__.load({
       pending: null,
       error: null,
     }
-    const OFF_HIDDEN_PROVIDERS = new Set(['deepseek-account', 'deepseek-official'])
-
     // The glass tube is the single place where reasoning strength is chosen.
     // Normal efforts occupy 0..(n-1)/n of its travel; the last station is the
     // infinity/Persistent mode. Catalog order is the provider's low→high order.
-    function deriveModelStrength(snapshot, defaultLabel) {
+    function deriveModelStrength(snapshot, defaultLabel, offLabel = 'Off') {
       const current = snapshot?.current ?? null
       if (!current) return { current, choices: [], activeIndex: 0, reasoning: null }
       let reasoning = null
@@ -1041,16 +1246,16 @@ window.__ModuleLoader__.load({
       }
       if (!reasoning) return { current, choices: [], activeIndex: 0, reasoning: null }
       const efforts = Array.isArray(reasoning.efforts) ? reasoning.efforts : []
-      const offered = OFF_HIDDEN_PROVIDERS.has(current.provider)
-        ? efforts.filter(effort => effort.id !== 'off' || effort.id === reasoning.defaultEffort)
-        : efforts
       const choices = []
       if (reasoning.defaultEffort === undefined) {
         choices.push({ id: undefined, label: defaultLabel })
       }
-      for (const effort of offered) {
+      for (const effort of efforts) {
         if (!effort || typeof effort.id !== 'string') continue
-        choices.push({ id: effort.id, label: effort.name || effort.id })
+        choices.push({
+          id: effort.id,
+          label: effort.id === 'off' ? offLabel : (effort.name || effort.id),
+        })
       }
       const effective = current.reasoningEffort ?? reasoning.defaultEffort
       const found = choices.findIndex(choice => choice.id === effective)
@@ -1060,6 +1265,68 @@ window.__ModuleLoader__.load({
         choices,
         activeIndex: found >= 0 ? found : 0,
       }
+    }
+
+    function CrystalCanvas() {
+      const canvasRef = useRef(null)
+      useEffect(() => {
+        const canvas = canvasRef.current
+        if (!canvas || typeof canvas.getContext !== 'function') return undefined
+        const context = canvas.getContext('2d')
+        if (!context) return undefined
+        let stopped = false
+        let raf = 0
+        let width = 0
+        let height = 0
+        let dpr = 2
+        const reduced = typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        const started = performance.now()
+        const paintAt = (time) => {
+          if (width <= 0 || height <= 0) return
+          context.setTransform(dpr, 0, 0, dpr, 0, 0)
+          paintCrystalGlass(context, width, height, reduced ? 4.2 : time)
+        }
+        const resize = () => {
+          const rect = canvas.getBoundingClientRect()
+          const nextWidth = Math.max(0, rect.width)
+          const nextHeight = Math.max(0, rect.height)
+          const nextDpr = Math.min(3, Math.max(2, window.devicePixelRatio || 1))
+          if (nextWidth === width && nextHeight === height && nextDpr === dpr) return
+          width = nextWidth
+          height = nextHeight
+          dpr = nextDpr
+          canvas.width = Math.max(1, Math.round(width * dpr))
+          canvas.height = Math.max(1, Math.round(height * dpr))
+          // Reduced-motion users get one stable, crisp frame. Repaint it after
+          // resizing because changing canvas dimensions clears the bitmap.
+          if (reduced) paintAt(4.2)
+        }
+        resize()
+        const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(resize) : null
+        observer?.observe(canvas)
+        const draw = (now) => {
+          if (stopped) return
+          const host = canvas.closest('.dsh-continuous-chip--menu')
+          const mode = host?.getAttribute('data-continuous-mode')
+          const preview = host?.getAttribute('data-continuous-preview')
+          const dragging = host?.getAttribute('data-continuous-dragging') === 'true'
+          const visible = mode === 'on' && !(preview === 'ordinary' && dragging)
+          if (visible) paintAt((now - started) / 1000)
+          if (!reduced) raf = requestAnimationFrame(draw)
+        }
+        raf = requestAnimationFrame(draw)
+        return () => {
+          stopped = true
+          cancelAnimationFrame(raf)
+          observer?.disconnect()
+        }
+      }, [])
+      return h('canvas', {
+        ref: canvasRef,
+        className: 'dsh-continuous-chip__crystal-canvas',
+        'aria-hidden': true,
+      })
     }
 
     function ContinuousChip(props) {
@@ -1092,7 +1359,7 @@ window.__ModuleLoader__.load({
       ), [directory])
       const modelSnapshot = useSyncExternalStore(subscribeDirectory, getDirectorySnapshot, getDirectorySnapshot)
       const surfaceCopy = language()
-      const strength = deriveModelStrength(modelSnapshot, surfaceCopy.providerDefault)
+      const strength = deriveModelStrength(modelSnapshot, surfaceCopy.providerDefault, surfaceCopy.effortOff)
       const effortChoices = strength.choices
       const effortCount = effortChoices.length
       const activeEffortIndex = Math.max(0, Math.min(effortCount - 1, strength.activeIndex))
@@ -1598,6 +1865,7 @@ window.__ModuleLoader__.load({
           h('span', { key: 'near', className: 'dsh-continuous-chip__stars dsh-continuous-chip__stars--near' }),
         ),
         h('span', { key: 'glass', className: 'dsh-continuous-chip__glass', 'aria-hidden': true }),
+        h(CrystalCanvas, { key: 'crystal-canvas' }),
         h(
           'span',
           { key: 'thumb-lane', className: 'dsh-continuous-chip__thumb-lane', 'aria-hidden': true },

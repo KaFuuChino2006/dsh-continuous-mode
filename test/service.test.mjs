@@ -235,7 +235,11 @@ function makeHarness() {
 async function makeService(t, options = {}, sharedHarness) {
   const h = sharedHarness ?? makeHarness()
   const stateDir = options.stateDir ?? await mkdtemp(join(tmpdir(), 'dsh-continuous-test-'))
-  const service = new ContinuousModeService(h.ctx, { ...options, stateDir })
+  const service = new ContinuousModeService(h.ctx, {
+    ...(options.autoEnable === undefined ? { autoEnable: true } : {}),
+    ...options,
+    stateDir,
+  })
   if (options.start !== false) {
     service.start()
     await service.ready
@@ -880,7 +884,7 @@ test('manual OFF suppresses auto-enable across restarts; explicit ON clears it, 
   // Simulate a fresh service instance loading the same ledger.
   first.service.dispose()
   const secondHarness = makeHarness()
-  const second = new ContinuousModeService(secondHarness.ctx, { stateDir: first.stateDir })
+  const second = new ContinuousModeService(secondHarness.ctx, { stateDir: first.stateDir, autoEnable: true })
   second.start()
   await second.ready
   t.after(() => second.dispose())
@@ -949,9 +953,33 @@ test('auto-enable rolls the switch back when native goal creation fails, and its
 test('auto-enable can be disabled by configuration', async (t) => {
   const { service, addAgent, registeredTools } = await makeService(t, { autoEnable: false })
   const agent = addAgent('s1')
-  const tool = registeredTools.find((item) => item.name === 'continuous_mode_enable')
-  await assert.rejects(tool.execute({ objective: 'A substantial task that cannot auto-enable because the installation disabled it.' }, { agent }), /disabled in this installation/i)
+  assert.equal(registeredTools.some((item) => item.name === 'continuous_mode_enable'), false)
+  await assert.rejects(service.enableAutomatically(agent, 'A substantial task that cannot auto-enable because the installation disabled it.'), /disabled in this installation/i)
   assert.equal(service.records.has('s1'), false)
+})
+
+test('auto-enable is opt-in by default, and a live settings ref controls it without a restart', async (t) => {
+  let value = false
+  const setting = { get: () => value }
+  const { service, addAgent, registeredTools, promptSections } = await makeService(t, { autoEnable: setting })
+  const agent = addAgent('s1')
+  const objective = 'Build a substantial verified result when the user has allowed autonomous activation.'
+  const section = promptSections.find((item) => item.name === 'continuous-mode:policy')
+  assert.equal(section.text({ agent }), '')
+  assert.equal(registeredTools.length, 0)
+  await assert.rejects(service.enableAutomatically(agent, objective), /disabled in this installation/i)
+  assert.equal(service.records.has('s1'), false)
+  value = true
+  assert.match(section.text({ agent }), /on demand \(currently OFF\)/i)
+  const tool = registeredTools.find((item) => item.name === 'continuous_mode_enable')
+  assert.ok(tool)
+  const result = await tool.execute({ objective }, { agent })
+  assert.equal(result.created, true)
+  assert.equal(service.records.has('s1'), true)
+  value = false
+  await assert.rejects(tool.execute({ objective }, { agent }), /disabled in this installation/i)
+  assert.equal(registeredTools.length, 0)
+  assert.equal(service.records.has('s1'), true)
 })
 
 test('HTTP API validates requests and completes arming, model goal creation, and OFF round trips', async (t) => {

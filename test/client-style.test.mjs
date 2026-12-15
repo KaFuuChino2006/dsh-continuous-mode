@@ -36,3 +36,37 @@ test('pulling an active thumb left switches the menu to an ordinary preview', ()
   assert.match(client, /\[data-continuous-preview="ordinary"\]\[data-continuous-dragging="true"\][^{]*__fill\{opacity:1\}/)
   assert.match(client, /\[data-continuous-preview="ordinary"\]\[data-continuous-dragging="true"\][^{]*__cosmos/)
 })
+
+test('glass tube uses the promo film vector scene on a high-DPI canvas', () => {
+  assert.match(client, /function paintCrystalGlass\(g, width, height, time\)/)
+  assert.match(client, /const CRYSTAL_DUST = Array\.from\(\{ length: 58 \}/)
+  assert.match(client, /const CRYSTAL_BOKEH = Array\.from\(\{ length: 9 \}/)
+  assert.match(client, /getContext\('2d'\)/)
+  assert.match(client, /Math\.min\(3,\s*Math\.max\(2,\s*window\.devicePixelRatio \|\| 1\)\)/)
+  assert.match(client, /requestAnimationFrame\(/)
+  assert.match(client, /cancelAnimationFrame\(/)
+  assert.match(client, /ResizeObserver/)
+  assert.match(client, /prefers-reduced-motion: reduce/)
+  for (const color of ['#4A278B', '#653DB2', '#8056CB', '#7449BD', '#6036A9', '#5B32A4']) {
+    assert.match(client, new RegExp(color, 'i'))
+  }
+  assert.match(client, /cloud\.dir \* cloud\.speed \* time/)
+  assert.match(client, /star\.dir \* star\.speed \* time/)
+  assert.match(client, /star\.glint/)
+})
+
+test('canvas layer shows only for the glass state and yields to ordinary drag preview', () => {
+  assert.match(client, /className: 'dsh-continuous-chip__crystal-canvas'/)
+  assert.match(client, /const visible = mode === 'on' && !\(preview === 'ordinary' && dragging\)/)
+  assert.match(client, /h\(CrystalCanvas, \{ key: 'crystal-canvas' \}\)/)
+  assert.match(client, /\[data-continuous-mode="on"\] [^{]*__crystal-canvas\{opacity:1\}/)
+  assert.match(client, /\[data-continuous-preview="ordinary"\]\[data-continuous-dragging="true"\] [^{]*__crystal-canvas\{\s*opacity:0/)
+})
+
+test('model strength keeps the provider off effort as the lowest selectable level', () => {
+  assert.doesNotMatch(client, /OFF_HIDDEN_PROVIDERS/)
+  assert.doesNotMatch(client, /effort\.id !== 'off'/)
+  assert.match(client, /effort\.id === 'off' \? offLabel/)
+  assert.match(client, /effortOff: '关闭思考'/)
+  assert.match(client, /effortOff: 'Off'/)
+})

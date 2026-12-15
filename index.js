@@ -3,8 +3,24 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+let configSchema
+try {
+  const schemastery = await import('@deepseek-ai/schemastery')
+  configSchema = schemastery.default ?? schemastery
+} catch {
+  // Plain Node unit tests do not ship the DSH runtime's schema package.
+}
+
 export const name = 'dsh-continuous-mode'
 export const inject = ['agents', 'goals', 'agentTeams', 'systemPrompt', 'webServer', 'tools']
+export const Config = configSchema?.object
+  ? configSchema.object({
+      autoEnable: configSchema.boolean()
+        .default(false)
+        .description('允许 AI 自主选择：复杂任务中可自行开启持续模式；关闭时只有你能手动开启。')
+        .volatile(),
+    })
+  : undefined
 
 const API_PREFIX = '/continuous-mode/api-v2'
 const MAX_GOAL_ROUNDS = 128
@@ -204,7 +220,21 @@ export class ContinuousModeService {
     this.webServer = ctx.webServer
     this.tools = options.tools ?? ctx.tools ?? (typeof ctx.get === 'function' ? ctx.get('tools') : undefined)
     this.llm = options.llm ?? (typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm)
-    this.autoEnable = options.autoEnable !== false
+    const autoEnableOption = options.autoEnable
+    this._autoEnableRegistered = false
+    Object.defineProperty(this, 'autoEnable', {
+      enumerable: true,
+      get() {
+        const value = this.syncAutoEnableTool()
+        return value
+      },
+    })
+    this._readAutoEnable = () => {
+      let value = autoEnableOption
+      if (typeof value?.get === 'function') value = value.get()
+      else if (typeof value === 'function') value = value()
+      return value === true
+    }
     this.autoToolRegistered = false
     this.logger = console
     this.stateDir = options.stateDir ?? join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'continuous-mode')
@@ -232,7 +262,7 @@ export class ContinuousModeService {
       .then(() => {
         if (this.disposed) return
         this.registerPrompt()
-        this.registerTool()
+        this.syncAutoEnableTool()
         this.reconcileAll()
       })
 
@@ -255,6 +285,22 @@ export class ContinuousModeService {
       .catch((error) => {
         this.logger.warn?.(`[continuous-mode] event handling failed: ${errorText(error)}`)
       })
+  }
+
+  syncAutoEnableTool() {
+    const enabled = this._readAutoEnable()
+    if (enabled && !this._autoEnableRegistered && !this.disposed) {
+      this._autoEnableRegistered = true
+      this.registerTool()
+    } else if (!enabled && this._autoEnableRegistered) {
+      this._autoEnableRegistered = false
+      try {
+        this.unregisterTool?.()
+      } catch {}
+      this.unregisterTool = undefined
+      this.autoToolRegistered = false
+    }
+    return enabled
   }
 
   registerPrompt() {
@@ -1276,14 +1322,20 @@ export class ContinuousModeService {
 
 const activeServices = new WeakMap()
 
-export function apply(ctx) {
+function readAutoEnable(config) {
+  const value = config?.autoEnable
+  if (typeof value?.get === 'function') return value.get() === true
+  return value === true
+}
+
+export function apply(ctx, config) {
   const previous = activeServices.get(ctx)
   if (previous) {
     try {
       previous.dispose()
     } catch {}
   }
-  const service = new ContinuousModeService(ctx)
+  const service = new ContinuousModeService(ctx, { autoEnable: () => readAutoEnable(config) })
   activeServices.set(ctx, service)
   // Cordis owns effect cleanup. A raw ctx.on('dispose') is not a substitute:
   // without an effect disposer the prefix route survives a hot reload.
