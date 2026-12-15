@@ -16,7 +16,7 @@ DeepSeek Harness 的 GPT 风格「持续模式 / 持续质量模式」插件。�
 dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 ```
 
-也可以从 [GitHub Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.11.0](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/download/v1.11.0/dsh-continuous-mode-1.11.0.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
+也可以从 [GitHub Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.12.0](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/download/v1.12.0/dsh-continuous-mode-1.12.0.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
 
 ## 更新
 
@@ -100,8 +100,8 @@ dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
 - `client.js` — 浏览器端：原生模型菜单内的一体化强度滑杆、`∞` 开启按钮、Canvas 星云水晶管、实时拖动预览与菜单重复行折叠。
 - `cordis.patch.yml` — DSH bundle 补丁。
 - `preview.png` — 普通档、刚开启、持续工作、独立打磨四种状态预览。
-- `test/` — 盲审门契约回归测试、客户端样式回归测试、完成度结论解析与自动跟踪幂等性回归测试；当前共 28 项。`package.json` 中的版本为 `1.10.2`。
-- `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.15` 的 MIT 源码与本地补丁：完成度校验区分 `pass` / `blocking` / `advisory`，只有阻塞项通过 `agent.steer(...)` 直接插话，可选打磨建议默认静默结案（可在设置关闭「静默可选建议」恢复严格提示），并兼容旧版完成度格式；自动跟踪按 `goalId` 幂等，任务结束后不会在后续 idle 中重新登记并重复催办；同时修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
+- `test/` — 盲审门契约回归测试、客户端样式回归测试、完成度结论解析、任务可靠性 Goal 守卫与自动跟踪幂等性回归测试；当前共 41 项。`package.json` 中的版本为 `1.12.0`。
+- `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.16` 的 MIT 源码与本地补丁：自动任务严格跟随一个存活的原生 Goal；在插话、完成度校验、重启恢复、停滞唤醒前都会复核 Goal，已完成则结案，已暂停、解除武装、被替换或失联则停止任务且不唤醒，热重载也会收束已唤醒过的陈旧活动任务。完成度校验区分 `pass` / `blocking` / `advisory`，只有阻塞项通过 `agent.steer(...)` 直接插话，可选打磨建议默认静默结案（可在设置关闭「静默可选建议」恢复严格提示）；自动跟踪按 `goalId` 幂等，并修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
 
 ## 开发检查
 

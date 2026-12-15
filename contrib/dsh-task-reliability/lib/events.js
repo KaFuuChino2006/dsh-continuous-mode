@@ -15,6 +15,7 @@ import { runVerification } from './verify.js';
 import { markAgentError, rescueAfterError, rescueTurn } from './rescue.js';
 import { PLUGIN_EVENTS } from './emit.js';
 import { AUTOPILOT_DENY_REASON, DIRECT_CONTINUE_TEXT, REPEAT_BREAK_TEXT, RETRY_MAX_DELAY_MS, RATE_WINDOW_MS, } from './constants.js';
+import { autoTaskBelongsToGoal, goalView, reconcileAutoTaskGoal, retireAutoTask } from './goal-guard.js';
 // ── 状态辅助 ───────────────────────────────────────────────────────────────
 /** 请求级重试计数（按会话 + 时间窗）。 */
 function retryBudget(sessionId, shared) {
@@ -49,24 +50,21 @@ function signalAborted(signal) {
     return signal !== undefined && signal !== null && signal.aborted === true;
 }
 // ── 自动跟踪 ───────────────────────────────────────────────────────────────
-function goalView(ctx, agent) {
-    try {
-        const goals = ctx.get('goals');
-        const view = goals?.get?.(agent);
-        if (view !== undefined && view !== null && typeof view === 'object')
-            return view;
+/** Re-check an auto task against its live Goal; stale tasks are closed once. */
+function currentTask(agent, shared) {
+    const task = activeTaskOf(shared.store, agent.id);
+    if (task === undefined || task.source !== 'auto')
+        return task;
+    const gate = reconcileAutoTaskGoal(shared.ctx, agent, task);
+    if (gate.allowed) {
+        if (gate.changed)
+            shared.save();
+        return task;
     }
-    catch {
-        // ignore
-    }
+    const status = retireAutoTask(task, gate.goal);
+    shared.save();
+    shared.ctx.logger?.info?.(`[dsh-task-reliability] 自动任务不再跟随原生 Goal，已收束为 ${status}（taskId=${task.id}，sessionId=${agent.id}，原因=${task.stopReason}）`);
     return undefined;
-}
-/** Legacy auto-tasks did not persist goalId: their creation time still scopes them to one goal. */
-function autoTaskBelongsToGoal(task, goal) {
-    if (typeof task.goalId === 'string' && task.goalId !== '')
-        return task.goalId === goal.id;
-    return typeof goal.createdAt === 'number' && typeof task.createdAt === 'number'
-        && task.createdAt >= goal.createdAt;
 }
 /**
  * 自动跟踪：只为当前正在执行的原生 goal 登记一次。
@@ -78,15 +76,8 @@ function maybeAutoTrack(agent, shared) {
         return;
     const goal = goalView(shared.ctx, agent);
     const goalId = typeof goal?.id === 'string' ? goal.id : '';
-    const active = activeTaskOf(shared.store, agent.id);
+    const active = currentTask(agent, shared);
     if (active !== undefined) {
-        // 兼容旧账本：给首次见到的活跃自动任务补上 goalId，便于终态后仍能去重。
-        if (active.source === 'auto' && active.goalId === undefined && goalId !== ''
-            && goal?.phase === 'active' && goal?.activation === 'armed'
-            && autoTaskBelongsToGoal(active, goal)) {
-            active.goalId = goalId;
-            shared.save();
-        }
         return;
     }
     if (goal === undefined || goal === null || goal.phase !== 'active' || goal.activation !== 'armed')
@@ -264,7 +255,7 @@ async function handleTurnStopping(agent, signal, shared) {
         repeat.turnSeq += 1;
     if (signalAborted(signal))
         return;
-    const task = activeTaskOf(shared.store, agent.id);
+    const task = currentTask(agent, shared);
     if (!shouldSteer(task, repeat)) {
         // 无任务无循环：普通对话截断救场（issue #147，受开关/上限/冷却约束）。
         rescueTurn(agent, shared);

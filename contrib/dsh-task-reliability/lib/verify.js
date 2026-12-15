@@ -11,6 +11,19 @@ import { lastAssistantText, summarizeSession } from './text.js';
 import { DIRECT_CONTINUE_TEXT, RESUME_CONTINUE_TEXT, VERIFY_TIMEOUT_MS, WAKE_CONTINUE_TEXT } from './constants.js';
 import { PLUGIN_EVENTS } from './emit.js';
 import { parseConclusion } from './verdict.js';
+import { reconcileAutoTaskGoal, retireAutoTask } from './goal-guard.js';
+/** Auto tasks may wake the main agent only while their own Goal is active and armed. */
+function autoTaskAllowed(ctx, agent, task, save) {
+    const gate = reconcileAutoTaskGoal(ctx, agent, task);
+    if (gate.changed)
+        save();
+    if (gate.allowed)
+        return true;
+    const status = retireAutoTask(task, gate.goal);
+    save();
+    ctx.logger?.info?.(`[dsh-task-reliability] 自动任务已停止跟随 Goal，收束为 ${status}（taskId=${task.id}，sessionId=${agent.id}，原因=${task.stopReason}）`);
+    return false;
+}
 function verifyPrompt(task, summary) {
     return `你是一个任务完成度校验员。请阅读以下任务与当前会话进展，判断任务是否已经真正完成。
 
@@ -143,6 +156,8 @@ function concludeAdvisory(ctx, task, agent, save, emit, conclusion) {
 }
 /** 完整校验流程：创建校验 agent → 收集结论 → done 结案或唤醒继续。 */
 export async function runVerification(ctx, store, task, agent, save, emit, options = {}) {
+    if (!autoTaskAllowed(ctx, agent, task, save))
+        return;
     const agents = ctx.get('agents');
     if (!verifyServiceReady(agents))
         return continueDirect(ctx, task, agent, save, emit);
@@ -158,6 +173,9 @@ export async function runVerification(ctx, store, task, agent, save, emit, optio
     });
     const conclusion = await collectConclusion(handle, task, summary);
     await disposeHandle(handle);
+    // The Goal may have been paused/completed while the verifier was running.
+    if (!autoTaskAllowed(ctx, agent, task, save))
+        return;
     task.verifyCount += 1;
     task.updatedAt = Date.now();
     if (conclusion?.kind === 'pass') {
@@ -211,10 +229,17 @@ export async function resumeActiveTasks(ctx, store, save, emit) {
     for (const task of store.tasks) {
         if (task.status !== 'active')
             continue;
+        // 已经唤醒过的任务不会再次 followup，但仍要在启动/重载时核对
+        // Goal 是否仍存活，否则旧的自动任务会以 active 状态一直留在账本里。
+        const live = agents.get(task.sessionId);
+        if (live !== undefined && !autoTaskAllowed(ctx, live, task, save))
+            continue;
         if (task.resumeAt !== 0)
             continue;
         const agent = await tryResumeAgent(agents, task);
         if (agent === undefined)
+            continue;
+        if (!autoTaskAllowed(ctx, agent, task, save))
             continue;
         wakeAgent(task, agent);
         ctx.logger?.info?.(`[dsh-task-reliability] 重启恢复任务（taskId=${task.id}，sessionId=${task.sessionId}，注入继续指令）`);
@@ -252,6 +277,8 @@ export async function wakeStalledTask(ctx, task, save, emit) {
         return false;
     }
     if (agent === undefined)
+        return false;
+    if (!autoTaskAllowed(ctx, agent, task, save))
         return false;
     try {
         agent.followup(userMessage(WAKE_CONTINUE_TEXT(task.description)));

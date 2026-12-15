@@ -1,4 +1,4 @@
-# Local patch for dsh-task-reliability 0.4.15
+# Local patch for dsh-task-reliability 0.4.16
 
 This directory is the MIT-licensed `dsh-task-reliability@0.4.15` distribution
 with the following local changes:
@@ -27,5 +27,20 @@ with the following local changes:
   This prevents repeated continuation messages after a task has ended.
 - `README.md` and comments: describe the `steer` behavior.
 
-The local companion patch is versioned `0.4.15`; the `dsh-continuous-mode`
-package version is `1.10.2`.
+### 0.4.16 — native Goal binding for automatic wakeups
+
+- `lib/goal-guard.js` and `lib/events.js`, `lib/verify.js`: automatic tasks are
+  now fail-closed followers of one live native Goal. Before steering,
+  verifying, resuming, waking from the stall watchdog, or handling task
+  status, the companion checks that the Goal is still `active` and `armed`.
+  Completed Goals close their task as `done`; paused, disarmed, replaced,
+  missing, or unbound legacy auto tasks stop as `paused` without wakeups.
+  Manual tasks and already-resident reviewer checks are not bound by this rule.
+- `lib/verify.js`: startup/reload reconciliation also checks live agents for
+  already-woken automatic tasks (`resumeAt != 0`) and retires stale ones,
+  instead of leaving them `active` forever in the task ledger.
+- Regression coverage: `test/task-reliability-goal-guard.test.mjs` and the
+  full 41-test suite cover these stop conditions.
+
+The local companion patch is versioned `0.4.16`; the `dsh-continuous-mode`
+package version is `1.12.0`.

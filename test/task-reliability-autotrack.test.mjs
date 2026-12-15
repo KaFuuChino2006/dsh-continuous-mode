@@ -33,6 +33,7 @@ function harness(goal) {
         repeatStates: new Map(),
         retryBuckets: new Map(),
         errorMarks: new Map(),
+        rescueStates: new Map(),
         actionLog: [],
         save() { saved.push(structuredClone(store)); },
         emit(_type, payload) { emitted.push(payload); },
@@ -45,8 +46,9 @@ function harness(goal) {
         steer(message) { this.steered.push(message); },
     };
     return {
-        store, agent, saved, emitted, holder,
+        store, agent, saved, emitted, holder, handlers,
         async idle() { await handlers.get('agent/status')({ agent, status: 'idle' }); },
+        async stopping(signal) { await handlers.get('agent/turn-stopping')({ agent, signal }); },
     };
 }
 
@@ -129,4 +131,72 @@ test('an active legacy task is linked to its current goal without creating a dup
     await h.idle();
     assert.equal(h.store.tasks.length, 1);
     assert.equal(h.store.tasks[0].goalId, 'goal-live');
+});
+
+test('a paused Goal retires its auto task instead of steering the next turn', async () => {
+    const h = harness(goal('goal-paused'));
+    await h.idle();
+    assert.equal(h.store.tasks[0].status, 'active');
+    h.holder.value = goal('goal-paused', { phase: 'paused', activation: 'disarmed' });
+    await h.stopping();
+    assert.equal(h.agent.steered.length, 0);
+    assert.equal(h.store.tasks[0].status, 'paused');
+    assert.equal(h.store.tasks[0].stopReason, 'goal-paused');
+});
+
+test('a completed Goal retires its auto task as done without another reminder', async () => {
+    const h = harness(goal('goal-complete'));
+    await h.idle();
+    h.holder.value = goal('goal-complete', { phase: 'complete', activation: 'disarmed' });
+    await h.stopping();
+    assert.equal(h.agent.steered.length, 0);
+    assert.equal(h.store.tasks[0].status, 'done');
+    assert.equal(h.store.tasks[0].stopReason, 'goal-complete');
+    await h.idle();
+    assert.equal(h.store.tasks.length, 1, 'the terminal credential must prevent re-registering the old Goal');
+});
+
+test('a disarmed or replaced Goal cannot reuse the old auto task', async () => {
+    const h = harness(goal('goal-old'));
+    await h.idle();
+    h.holder.value = goal('goal-old', { activation: 'disarmed' });
+    await h.stopping();
+    assert.equal(h.agent.steered.length, 0);
+    assert.equal(h.store.tasks[0].status, 'paused');
+    assert.equal(h.store.tasks[0].stopReason, 'goal-disarmed');
+
+    const h2 = harness(goal('goal-old'));
+    await h2.idle();
+    h2.holder.value = goal('goal-new', { createdAt: 2000, updatedAt: 2000 });
+    await h2.stopping();
+    assert.equal(h2.agent.steered.length, 0);
+    assert.equal(h2.store.tasks[0].status, 'paused');
+    assert.equal(h2.store.tasks[0].stopReason, 'goal-replaced');
+    await h2.idle();
+    assert.equal(h2.store.tasks.length, 2);
+    assert.equal(h2.store.tasks[1].goalId, 'goal-new');
+    assert.equal(h2.store.tasks[1].status, 'active');
+});
+
+test('a stale legacy active task without goalId is retired when no armed Goal exists', async () => {
+    const h = harness(goal('goal-finished'));
+    await h.idle();
+    delete h.store.tasks[0].goalId;
+    h.store.tasks[0].loopCount = 5;
+    h.holder.value = goal('goal-finished', { phase: 'complete', activation: 'disarmed' });
+    await h.stopping();
+    assert.equal(h.agent.steered.length, 0);
+    assert.equal(h.store.tasks[0].status, 'done');
+});
+
+test('manual tasks keep steering when a Goal is paused or complete', async () => {
+    const h = harness(goal('goal-manual', { phase: 'complete', activation: 'disarmed' }));
+    h.store.tasks.push({
+        id: 'task-manual', sessionId: h.agent.id, description: '手动任务', status: 'active',
+        mode: 'direct', source: 'manual', loopCount: 0, verifyCount: 0,
+    });
+    await h.stopping();
+    assert.equal(h.agent.steered.length, 1);
+    assert.match(h.agent.steered[0].content[0].text, /手动任务/);
+    assert.equal(h.store.tasks[0].status, 'active');
 });
