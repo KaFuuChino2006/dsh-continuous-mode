@@ -1,6 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 let configSchema
@@ -43,24 +43,32 @@ export const Config = configSchema?.object
   : undefined
 
 const API_PREFIX = '/continuous-mode/api-v2'
+// Same-process coordination with the bundled task-reliability companion.
+// Symbol.for survives hot reloads and duplicate module instances, so a patched
+// companion can ask whether a session is already owned by continuous mode.
+const OWNERSHIP_REGISTRY = Symbol.for('dsh.continuous-mode.ownership.v1')
+const ownershipRegistry = globalThis[OWNERSHIP_REGISTRY] instanceof Set
+  ? globalThis[OWNERSHIP_REGISTRY]
+  : (globalThis[OWNERSHIP_REGISTRY] = new Set())
 const MAX_GOAL_ROUNDS = 128
 const MAX_BODY_BYTES = 16 * 1024
 const STATE_VERSION = 1
 const COMPANION_PACKAGE = 'dsh-task-reliability'
-const COMPANION_MIN_VERSION = '0.4.15'
+const COMPANION_MIN_VERSION = '0.4.17'
 const WORK_PHASE = 'work'
 const AUDIT_PHASE = 'audit'
 const AUDIT_OBJECTIVE_PREFIX = '独立复查与打磨：'
 const REWORK_OBJECTIVE_PREFIX = '复核整改：'
 const REWORK_MARKER = '\n\n【独立复核未通过，整改要求】\n'
 const AUTO_ENABLE_TOOL = 'continuous_mode_enable'
-// Reviewers inherit the parent's tool composition so they can inspect the real
-// artifacts, but the quality gate must never mutate the work it is judging.
-// Deny names are accepted by tools.restrict() even when a deployment does not
-// register that tool, so this also covers optional mutating integrations.
+// Reviewers inherit the parent's read tools and get shell access for real
+// verification, but only inside a fresh workspace-write scratch directory.
+// Direct file editors, desktop control and delegation stay unavailable; every
+// approval would be denied by the pinned `never` policy. Deny names are
+// accepted by tools.restrict() even when a tool is not registered.
 const REVIEWER_DENIED_TOOLS = Object.freeze([
   'write', 'edit', 'apply_patch', 'delete_file', 'move_file',
-  'pwsh', 'bash', 'shell', 'terminal', 'cua_run_code',
+  'cua_run_code',
   'subagent', 'subagent_fork', 'workflow', 'send_message',
   'team_task_create', 'team_task_update', 'team_task_delete', 'team_task_reassign',
   'create_goal', 'update_goal', 'continuous_mode_enable', 'todo_write',
@@ -111,7 +119,7 @@ function rootObjectiveOf(objective) {
   return text
 }
 
-function reworkObjectiveFor(rootObjective, issues, summary) {
+function reworkObjectiveFor(rootObjective, issues, summary, advice = {}) {
   const root = rootObjectiveOf(rootObjective)
   const clean = (value, cap) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, cap)
   const lines = []
@@ -122,6 +130,13 @@ function reworkObjectiveFor(rootObjective, issues, summary) {
     .slice(0, 24)
   for (const issue of list.length ? list : ['复核认为仍有需要继续验证或打磨的细节，请重新对照原目标检查并给出实证。']) {
     lines.push(`- ${issue}`)
+  }
+  const optional = [
+    ...(advice.improvements ?? []).slice(0, 4).map((item) => `- 改进「${clean(item.title, 120)}」${item.why ? `：${clean(item.why, 500)}` : ''}`),
+    ...(advice.innovations ?? []).slice(0, 3).map((item) => `- 创新「${clean(item.title, 120)}」${item.idea ? `：${clean(item.idea, 500)}` : ''}`),
+  ]
+  if (optional.length) {
+    lines.push('', '以下是独立复核附带的可选改进与创新建议。它们不是本次未通过的必需缺陷，不要为了清空建议而扩大范围；只顺手落实与目标一致、收益明确且风险可控的条目，其余在完成报告中简要说明取舍。', ...optional)
   }
   lines.push('', '不要把“已经存在实现或测试通过”直接当作完成。先复现并核验每条意见；修复后重新运行相关检查、观察真实输出，并在完成报告里写明证据。若某条意见不成立，也要给出可复核的反证。')
   return `${REWORK_OBJECTIVE_PREFIX}${root}${REWORK_MARKER}${lines.join('\n')}`
@@ -196,11 +211,93 @@ function reviewUserMessage(text) {
   }
 }
 
-function reviewPromptFor(objective, request, report) {
+function reviewOutcomeNotice(review, reason, detail) {
+  const passed = reason === 'verified-pass' && review?.outcome === 'pass'
+  const lines = [
+    passed ? '【独立复核已通过 · 持续模式已关闭】' : '【独立复核未完成或发现问题 · 持续模式已关闭】',
+    passed
+      ? '这不是新的任务。独立复核子代理已经结束，以下是它返回并已由系统接收的最终结果。'
+      : '这不是新的任务。独立复核已停止，连续模式也已关闭；以下是最终审批结果或停止原因。',
+  ]
+  if (!passed) {
+    const outcome = review?.outcome === 'revise'
+      ? '复核未通过：仍有需要整改的阻塞问题'
+      : review?.outcome === 'blocked'
+        ? '复核受阻：缺少继续验证所需的外部条件'
+        : '复核不可用或异常结束：没有得到可接受的质量结论'
+    lines.push(`复核状态：${outcome}`)
+    const explanation = String(review?.summary || detail || '').trim()
+    if (explanation) lines.push(`停止说明：${explanation}`)
+    if (detail && detail !== explanation) lines.push(`系统记录：${detail}`)
+  } else if (review.summary) {
+    lines.push(`复核结论：${review.summary}`)
+  }
+  const issues = (review?.issues ?? []).slice(0, 10)
+  if (issues.length) {
+    lines.push('', '需要解决的问题：', ...issues.map((issue, index) => `${index + 1}. ${issue}`))
+  }
+  const evidence = (review?.evidence ?? []).slice(0, 8)
+  if (evidence.length) {
+    lines.push('', '复核实际检查或验证过的证据：', ...evidence.map((item, index) => `${index + 1}. ${item}`))
+  }
+  const formatAdvisories = (items, kind, label) => {
+    const list = (items ?? []).slice(0, 4)
+    if (!list.length) return
+    lines.push('', `${label}（可选建议，不是未通过的缺陷）：`)
+    for (const item of list) {
+      const detailKey = kind === 'innovation' ? 'idea' : 'why'
+      const parts = [item[detailKey], item.benefit && `价值：${item.benefit}`, item.approach && `建议：${item.approach}`, item.risk && `代价/风险：${item.risk}`].filter(Boolean)
+      lines.push(`- ${item.title}${parts.length ? `：${parts.join('；')}` : ''}`)
+    }
+  }
+  formatAdvisories(review?.improvements, 'improvement', '可选的改进方向')
+  formatAdvisories(review?.innovations, 'innovation', '可选的创新想法')
+  lines.push(
+    '',
+    passed
+      ? '请现在直接向用户提交最终交付报告：概述成果、关键验证证据、真实存在的限制或取舍；可选建议可择要提及，不必全部展开。不要因为可选建议继续修改、重跑测试或创建新 Goal。'
+      : '请现在直接向用户提交最终说明：说明当前成果、已经验证的范围、复核发现的未解决问题或缺失验证；不要把未通过的工作说成全部完成。不要继续修改、重跑测试或重新开启目标，等待用户决定下一步。',
+  )
+  return lines.join('\n')
+}
+
+function normalizeReviewAdvisories(value, kind) {
+  if (!Array.isArray(value)) return []
+  const clip = (item, cap) => String(item ?? '').replace(/\s+/g, ' ').trim().slice(0, cap)
+  return value.map((item) => {
+    const source = typeof item === 'string'
+      ? { title: item }
+      : item && typeof item === 'object' && !Array.isArray(item) ? item : null
+    if (!source) return null
+    const pick = (...keys) => {
+      for (const key of keys) if (typeof source[key] === 'string' && source[key].trim()) return source[key]
+      return ''
+    }
+    const title = clip(pick('title', 'name', 'summary', 'suggestion', 'idea', 'description'), 240)
+    const mainKey = kind === 'innovation' ? 'idea' : 'why'
+    const main = clip(kind === 'innovation'
+      ? pick('idea', 'what', 'proposal', 'description', 'why', 'detail')
+      : pick('why', 'reason', 'observation', 'opportunity', 'description', 'detail'), 1000)
+    if (!title && !main) return null
+    return {
+      title: title || clip(main, 120),
+      [mainKey]: main,
+      benefit: clip(pick('benefit', 'value', 'impact'), 800),
+      approach: clip(pick('approach', 'how', 'suggestion', 'prototype'), 1000),
+      risk: clip(pick('risk', 'cost', 'tradeoff', 'effort'), 800),
+    }
+  }).filter(Boolean).slice(0, 8)
+}
+
+function reviewPromptFor(objective, request, report, environment = {}) {
   const clip = (value, cap) => String(value ?? '').trim().slice(0, cap)
+  const originalWorkspace = clip(environment.originalWorkspace, 2000)
+  const verificationWorkspace = clip(environment.verificationWorkspace, 2000)
   return [
-    'You are an independent, fresh-context quality reviewer for a completed work goal.',
-    'You did not take part in the work. Treat the executor report below as an untrusted claim, not evidence. Inspect the real workspace, artifacts, saved rendered output, and logs yourself using only the read-only inspection tools available to you. Editing tools, shell/terminal execution, goal tools, and delegation are denied for this review. Never claim to have run a command or test you could not run; cite the concrete files, screenshots, logs, or outputs you actually inspected.',
+    'You are an independent, fresh-context quality reviewer and product improvement consultant for a completed work goal.',
+    'You did not take part in the work. Treat the executor report below as an untrusted claim, not evidence. Inspect the real artifacts, rendered output, and logs yourself; run real checks where feasible instead of trusting the report.',
+    originalWorkspace ? `ORIGINAL WORKSPACE (evidence under review; do not modify it):\n${originalWorkspace}` : '',
+    verificationWorkspace ? `ISOLATED VERIFICATION WORKSPACE (writable scratch):\n${verificationWorkspace}\nYour shell tools run with workspace-write confinement and approvals disabled. Write temporary probes, copied fixtures, build outputs, test reports, and screenshots only inside this scratch directory. Never try to modify the original workspace, change its permissions, install into it, or bypass confinement. You may copy the relevant project or fixtures into scratch and execute tests, builds, scripts, or browser automation there when the available tools permit it. Use read-only tools on the original for inspection. Never claim to have run a command, interacted with a UI, or opened a screenshot you did not actually run or inspect; state any verification limitation explicitly.` : '',
     '',
     `ORIGINAL USER REQUEST:\n${clip(request, 6000)}`,
     '',
@@ -208,10 +305,11 @@ function reviewPromptFor(objective, request, report) {
     '',
     `EXECUTOR COMPLETION REPORT (UNTRUSTED):\n${clip(report, 8000) || '(No final report text was available. Inspect the artifacts directly.)'}`,
     '',
-    'Decide whether the objective is genuinely complete to a high user-facing standard. Look for missing requirements, real regressions, unverifiable claims, broken interactions/edges, and material polish gaps. Do not invent busywork, demand scope expansion, or repeat already-proven preferences. If the deliverable is already solid, PASS. If concrete defects or worthwhile gaps remain, REVISE with actionable evidence-backed issues. Use BLOCKED only when an external missing prerequisite prevents verification or progress.',
+    'First decide whether the objective is genuinely complete to a high user-facing standard. `issues` is ONLY for concrete defects: missing requirements, real regressions, unverifiable claims, broken interactions/edges, or material gaps in the requested result. Do not invent busywork or demand scope expansion in `issues`. PASS when the requested result holds; REVISE only when one or more concrete blocking issues remain. Use BLOCKED only when an external missing prerequisite prevents verification or progress.',
+    'Separately, act as a candid product consultant. Return useful, specific `improvements` (polish, clarity, ergonomics, robustness, performance) and `innovations` (grounded new ideas that could make the product more capable or distinctive). Include them even when the verdict is PASS. Every item must explain the observed opportunity, user benefit, concrete approach, and cost/risk; prefer a few high-signal ideas over generic filler. These advisory arrays NEVER block PASS and NEVER turn optional preference into a required defect.',
     'Your final reply must be ONLY one JSON object, with no Markdown fences or prose:',
-    '{"verdict":"pass"|"revise"|"blocked","summary":"short reason","issues":["each concrete defect or required check"],"evidence":["what you actually inspected or ran"]}',
-    'PASS requires issues to be empty. REVISE requires at least one specific issue. Never claim you inspected something you did not.',
+    '{"verdict":"pass"|"revise"|"blocked","summary":"short reason","issues":["each concrete blocking defect; empty on PASS"],"evidence":["what you actually inspected, ran, or observed"],"improvements":[{"title":"...","why":"evidence-backed opportunity or gap","benefit":"user value","approach":"concrete suggested change","risk":"cost/tradeoff"}],"innovations":[{"title":"...","idea":"grounded new capability or interaction","benefit":"why it matters","approach":"how to prototype or deliver it","risk":"cost/tradeoff"}]}',
+    'PASS requires issues to be empty and at least one non-empty evidence entry. REVISE requires at least one specific blocking issue. Empty advisory arrays are fine when there is no genuinely useful suggestion. Never claim you inspected or ran something you did not.',
   ].join('\n')
 }
 
@@ -249,7 +347,9 @@ function parseReviewVerdict(text) {
     : []
   if (verdict === 'pass' && (issues.length || !evidence.length)) return null
   if (verdict === 'revise' && !issues.length) return null
-  return { verdict, summary, issues, evidence }
+  const improvements = normalizeReviewAdvisories(value.improvements, 'improvement')
+  const innovations = normalizeReviewAdvisories(value.innovations, 'innovation')
+  return { verdict, summary, issues, evidence, improvements, innovations }
 }
 
 const AUTO_ENABLE_POLICY = [
@@ -501,6 +601,12 @@ export class ContinuousModeService {
     this.writeChain = Promise.resolve()
     this.disposed = false
     this.ready = Promise.resolve()
+    ownershipRegistry.add(this)
+  }
+
+  /** True only while this instance holds an enabled-session record. */
+  ownsSession(sessionId) {
+    return !this.disposed && this.records.has(sessionId)
   }
 
   start() {
@@ -846,21 +952,24 @@ export class ContinuousModeService {
     delete createdOptions.reasoningEffort
     const agentOptions = { ...createdOptions, ...(model ?? {}), subagentDepth: 1 }
     const header = agent?.session?.header ?? {}
+    const originalWorkspace = typeof header.cwd === 'string' && header.cwd ? header.cwd : ''
     let composedPreset
     try {
       composedPreset = this.ctx?.get?.('agentPresets')?.composedPreset?.(agent.ctx)
     } catch {}
     const meta = {
-      ...(typeof header.cwd === 'string' && header.cwd ? { cwd: header.cwd } : {}),
       ...(typeof composedPreset === 'string' && composedPreset ? { agentPreset: composedPreset } : {}),
       parentSession: agent.id,
       origin: 'subagent',
       delegationDepth: 1,
     }
+    let verificationWorkspace
     let timer
     let handle
     let createPromise
     try {
+      verificationWorkspace = await mkdtemp(join(tmpdir(), 'dsh-quality-review-'))
+      meta.cwd = verificationWorkspace
       const cancelled = new Promise((resolve) => { run.wake = resolve })
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`review timed out after ${this.reviewLimits.reviewTimeoutMs}ms`)), this.reviewLimits.reviewTimeoutMs)
@@ -878,8 +987,9 @@ export class ContinuousModeService {
           if (typeof tools?.restrict !== 'function') {
             throw new Error('reviewer tool restriction is unavailable')
           }
-          // Inherited read tools stay usable. All mutating, executing and
-          // delegation tools are denied before the reviewer can take a turn.
+          // Inherited read tools stay usable; shell execution is additionally
+          // confined by the per-reviewer policy appended below. Direct file
+          // editors, desktop control and delegation remain denied.
           tools.restrict({ deny: [...REVIEWER_DENIED_TOOLS] })
         },
       }))
@@ -892,10 +1002,24 @@ export class ContinuousModeService {
         }
         return null
       }
+      // Pin the policy before the reviewer can take a turn. The original
+      // project is evidence, not a writable target: shell builds and probes
+      // may write only in the fresh verification workspace. Escalation asks
+      // are denied deterministically. Fail closed if the session cannot record
+      // these overrides, rather than silently running with weaker defaults.
+      const reviewerSession = handle?.agent?.session
+      if (typeof reviewerSession?.append !== 'function') {
+        throw new Error('reviewer sandbox policy cannot be recorded')
+      }
+      reviewerSession.append('sandbox/mode', { mode: 'workspace-write', source: 'delegation' })
+      reviewerSession.append('approval/policy', { policy: 'never', source: 'delegation' })
       run.handle = handle
       const report = lastAssistantText(agent.session)
       const request = latestHumanRequest(agent.session, objective)
-      const prompt = reviewPromptFor(objective, request, report)
+      const prompt = reviewPromptFor(objective, request, report, {
+        originalWorkspace,
+        verificationWorkspace,
+      })
       const startIndex = sessionEventsOf(handle.agent.session).length
       const idle = Promise.resolve()
         .then(() => handle.agent.followup(reviewUserMessage(prompt)))
@@ -922,6 +1046,9 @@ export class ContinuousModeService {
       if (handle) {
         try { await handle.dispose?.() } catch {}
       }
+      if (verificationWorkspace) {
+        try { await rm(verificationWorkspace, { recursive: true, force: true }) } catch {}
+      }
     }
   }
 
@@ -929,10 +1056,28 @@ export class ContinuousModeService {
     if (this.disposed || this.records.get(agent.id) !== rec) return
     rec.reviewing = false
     rec.reviewDirty = false
-    this.stopRecord(agent, agent.id, reason, detail)
-    const stopped = this.lastStops.get(agent.id)
-    if (stopped && rec.lastReview) stopped.review = rec.lastReview
+    const stopped = this.stopRecord(agent, agent.id, reason, detail)
+    if (!stopped) return
+    const stop = this.lastStops.get(agent.id)
+    if (stop && rec.lastReview) stop.review = rec.lastReview
     await this.persist().catch(() => {})
+    if (this.disposed) return
+    const deliver = typeof agent?.steer === 'function'
+      ? agent.steer.bind(agent)
+      : typeof agent?.followup === 'function' ? agent.followup.bind(agent) : null
+    if (!deliver) {
+      this.logger.warn?.(`[continuous-mode] ${agent.id}: the completed review could not be delivered because the parent agent has no steer/followup method.`)
+      return
+    }
+    try {
+      await deliver(reviewUserMessage(reviewOutcomeNotice(rec.lastReview, reason, detail)))
+      const deliveredStop = this.lastStops.get(agent.id)
+      if (deliveredStop) deliveredStop.reviewDelivered = true
+    } catch (error) {
+      const failedStop = this.lastStops.get(agent.id)
+      if (failedStop) failedStop.reviewDeliveryError = errorText(error)
+      this.logger.warn?.(`[continuous-mode] ${agent.id}: could not deliver the final review to the parent agent: ${errorText(error)}`)
+    }
   }
 
   async applyBlindVerdict(agent, rec, goal, verdict, run) {
@@ -944,8 +1089,7 @@ export class ContinuousModeService {
     }
     const dirty = rec.reviewDirty === true
     if (verdictName === 'pass' && !dirty) {
-      this.stopRecord(agent, agent.id, 'verified-pass', verdict.summary || 'Independent reviewer passed the completed work.')
-      await this.persist().catch(() => {})
+      await this.stopAfterReview(agent, rec, 'verified-pass', verdict.summary || 'Independent reviewer passed the completed work.')
       return
     }
 
@@ -971,7 +1115,10 @@ export class ContinuousModeService {
     rec.reviewDirty = false
     rec.stage = 'reworking'
     const draft = {
-      objective: reworkObjectiveFor(goal.objective, issues, verdict.summary),
+      objective: reworkObjectiveFor(goal.objective, issues, verdict.summary, {
+        improvements: verdict.improvements,
+        innovations: verdict.innovations,
+      }),
       issues,
       summary: verdict.summary,
     }
@@ -1000,6 +1147,8 @@ export class ContinuousModeService {
             summary: verdict.summary,
             issues: [...verdict.issues].slice(0, 20),
             evidence: [...verdict.evidence].slice(0, 20),
+            improvements: (verdict.improvements ?? []).slice(0, 8),
+            innovations: (verdict.innovations ?? []).slice(0, 8),
             at: Date.now(),
             failures: attempt - 1,
           }
@@ -1019,6 +1168,8 @@ export class ContinuousModeService {
             summary: `独立复核暂不可用（${attempt}/${maxAttempts}）：${lastError}`,
             issues: [],
             evidence: [],
+            improvements: [],
+            innovations: [],
             at: Date.now(),
             failures: attempt,
           }
@@ -1854,18 +2005,22 @@ export class ContinuousModeService {
         } else {
           let verify = ''
           let events = ''
+          let goalGuard = ''
           try {
-            ;[verify, events] = await Promise.all([
+            ;[verify, events, goalGuard] = await Promise.all([
               readFile(join(packageDir, 'lib', 'verify.js'), 'utf8'),
               readFile(join(packageDir, 'lib', 'events.js'), 'utf8'),
+              readFile(join(packageDir, 'lib', 'goal-guard.js'), 'utf8'),
             ])
           } catch {}
           const steerInstalled = /agent\.steer\(userMessage\((?:DIRECT_CONTINUE_TEXT|reason)\b/.test(verify)
           const noReentry = /\bautoTaskBelongsToGoal\b/.test(events)
-          if (steerInstalled && noReentry) {
-            value = { ...base, installed: true, compatible: true, version, status: 'ok', detail: `已安装 ${COMPANION_PACKAGE}@${version}；直接插话修复和防重复续跑修复均已就绪。` }
+          const ownershipAware = /\bcontinuousModeOwnsSession\b/.test(goalGuard)
+            && /\bcontinuousModeOwnsSession\b/.test(events)
+          if (steerInstalled && noReentry && ownershipAware) {
+            value = { ...base, installed: true, compatible: true, version, status: 'ok', detail: `已安装 ${COMPANION_PACKAGE}@${version}；直接插话、Goal 守卫和持续模式归属让路修复均已就绪。` }
           } else {
-            value = { ...base, installed: true, version, status: 'incompatible', detail: `已安装 ${COMPANION_PACKAGE}@${version}，但缺少直接插话或防重复续跑修复；请更新到配套修复版。` }
+            value = { ...base, installed: true, version, status: 'incompatible', detail: `已安装 ${COMPANION_PACKAGE}@${version}，但缺少直接插话、Goal 守卫或持续模式归属让路修复；请更新到配套修复版。` }
           }
         }
       } catch (error) {
@@ -2165,6 +2320,7 @@ export class ContinuousModeService {
   dispose() {
     if (this.disposed) return
     this.disposed = true
+    ownershipRegistry.delete(this)
     for (const sessionId of [...this.reviewRuns.keys()]) this.cancelReview(sessionId)
     for (const timer of this.retryTimers.values()) clearTimeout(timer)
     this.retryTimers.clear()

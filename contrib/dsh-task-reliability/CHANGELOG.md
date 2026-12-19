@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.17] - 2026-12-18
+
+### 修复
+
+- 自动任务让位于会话级持续模式：当 `dsh-continuous-mode` 持有该会话时，已有自动任务收束为 `paused`（`stopReason=continuous-mode`），不再重复催办，也不再登记第二个自动任务。手动任务和独立使用的可靠性插件保持原行为。
+- 自动任务在插话、完成度校验、重启恢复与停滞唤醒前继续复核原生 Goal；已完成、暂停、解除武装、被替换或失联的 Goal 不会再次触发自动续跑。
+
+## [0.4.16] - 2026-12-15
+
+### 修复
+
+- 自动任务严格绑定存活且待续跑的原生 Goal，热重载时收束已唤醒过的陈旧自动任务；手动任务不受影响。
+
 ## [0.4.15] - 2026-12-15
 
 ### 新增

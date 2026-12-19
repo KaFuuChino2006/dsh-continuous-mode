@@ -19,7 +19,7 @@ function autoTaskAllowed(ctx, agent, task, save) {
         save();
     if (gate.allowed)
         return true;
-    const status = retireAutoTask(task, gate.goal);
+    const status = retireAutoTask(task, gate.goal, gate.reason);
     save();
     ctx.logger?.info?.(`[dsh-task-reliability] 自动任务已停止跟随 Goal，收束为 ${status}（taskId=${task.id}，sessionId=${agent.id}，原因=${task.stopReason}）`);
     return false;

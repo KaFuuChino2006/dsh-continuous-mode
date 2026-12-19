@@ -15,7 +15,7 @@ import { runVerification } from './verify.js';
 import { markAgentError, rescueAfterError, rescueTurn } from './rescue.js';
 import { PLUGIN_EVENTS } from './emit.js';
 import { AUTOPILOT_DENY_REASON, DIRECT_CONTINUE_TEXT, REPEAT_BREAK_TEXT, RETRY_MAX_DELAY_MS, RATE_WINDOW_MS, } from './constants.js';
-import { autoTaskBelongsToGoal, goalView, reconcileAutoTaskGoal, retireAutoTask } from './goal-guard.js';
+import { autoTaskBelongsToGoal, continuousModeOwnsSession, goalView, reconcileAutoTaskGoal, retireAutoTask } from './goal-guard.js';
 // ── 状态辅助 ───────────────────────────────────────────────────────────────
 /** 请求级重试计数（按会话 + 时间窗）。 */
 function retryBudget(sessionId, shared) {
@@ -61,7 +61,7 @@ function currentTask(agent, shared) {
             shared.save();
         return task;
     }
-    const status = retireAutoTask(task, gate.goal);
+    const status = retireAutoTask(task, gate.goal, gate.reason);
     shared.save();
     shared.ctx.logger?.info?.(`[dsh-task-reliability] 自动任务不再跟随原生 Goal，已收束为 ${status}（taskId=${task.id}，sessionId=${agent.id}，原因=${task.stopReason}）`);
     return undefined;
@@ -72,6 +72,12 @@ function currentTask(agent, shared) {
  * （done/failed/paused 等）保留为幂等凭据，避免每个 idle 都换新任务重新催办。
  */
 function maybeAutoTrack(agent, shared) {
+    if (continuousModeOwnsSession(agent.id)) {
+        // Retire a pre-existing auto task once, then never register another
+        // while continuous mode owns this session. Manual tasks are untouched.
+        currentTask(agent, shared);
+        return;
+    }
     if (!shared.store.mode.tracking)
         return;
     const goal = goalView(shared.ctx, agent);

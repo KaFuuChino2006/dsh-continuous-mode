@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -27,6 +28,7 @@ function makeHarness() {
   const teamPersisted = new Map()
   const teamCalls = []
   const teamControl = { failures: 0 }
+  const delivered = []
   const logger = { warn: (message) => logs.push(message), info: () => {} }
 
   const emit = (name, ...args) => {
@@ -153,7 +155,11 @@ function makeHarness() {
         return this.events.filter((event) => event.seq >= from && event.seq < to)
       },
     }
-    const agent = { id, session }
+    const agent = {
+      id,
+      session,
+      async steer(message) { delivered.push({ agentId: id, message }) },
+    }
     agents.map.set(id, agent)
     emit('agent/created', { agent })
     return agent
@@ -229,7 +235,7 @@ function makeHarness() {
     emit('session/event', agent.session, event)
   }
 
-  return { ctx, emit, goals, goalsByAgent, agents, addAgent, addHuman, addRound, endTurn, promptSections, routes, registeredTools, logs, teamModes, teamPersisted, teamCalls, teamControl }
+  return { ctx, emit, goals, goalsByAgent, agents, addAgent, addHuman, addRound, endTurn, promptSections, routes, registeredTools, logs, teamModes, teamPersisted, teamCalls, teamControl, delivered }
 }
 
 async function makeService(t, options = {}, sharedHarness) {
@@ -263,6 +269,7 @@ function attachReviewFactory(h) {
       id: options.sessionId,
       events: [],
       snapshotEvents() { return this.events },
+      append(type, data) { this.events.push({ seq: this.events.length, type, data }) },
     }
     let resolveIdle
     const idle = new Promise((resolve) => { resolveIdle = resolve })
@@ -387,6 +394,7 @@ const PASS = {
   issues: [],
   evidence: ['README.md documents install/use; client.js contains the Canvas renderer; test suite passes.'],
 }
+const noticeText = (entry) => entry.message.content.map((part) => part.text ?? '').join('\n')
 
 async function enabledWithGoal(t, onReviewerFollowup, options = {}) {
   const h = await makeReviewService(t, onReviewerFollowup, options)
@@ -409,15 +417,23 @@ test('blind-review gate fails closed when the native reviewer factory is unavail
   await assert.rejects(service.enableAutomatically(agent, 'A long autonomous task'), /native independent reviewer is unavailable|automatic enabling/)
 })
 
-test('PASS closes only after a fresh, isolated, read-only reviewer with evidence; cwd and restrictions are preserved', async (t) => {
+test('PASS closes only after a fresh, evidence-driven reviewer with sandboxed execution in a disposable workspace', async (t) => {
   let followups = 0
-  const h = await enabledWithGoal(t, (rec) => { followups += 1; rec.verdict(PASS) })
+  let scratchExistedDuringReview = false
+  const h = await enabledWithGoal(t, (rec) => {
+    followups += 1
+    scratchExistedDuringReview = existsSync(rec.options.meta.cwd)
+    rec.verdict(PASS)
+  })
   await h.goals.complete(h.agent)
   await waitFor(() => h.reviewers.length === 1, { label: 'fresh reviewer created' })
-  await waitFor(async () => !(await h.service.status('s1')).enabled && followups === 1, { label: 'verified close' })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && followups === 1 && h.delivered.length === 1, { label: 'verified close and delivered report' })
   const reviewer = h.reviewers[0]
   assert.notEqual(reviewer.session, h.agent.session)
-  assert.equal(reviewer.options.meta.cwd, '/workspace/project-a')
+  assert.notEqual(reviewer.options.meta.cwd, '/workspace/project-a')
+  assert.ok(reviewer.options.meta.cwd.startsWith(tmpdir()))
+  assert.equal(scratchExistedDuringReview, true)
+  assert.equal(existsSync(reviewer.options.meta.cwd), false)
   assert.equal(reviewer.options.meta.parentSession, 's1')
   assert.equal(reviewer.options.meta.origin, 'subagent')
   assert.equal(reviewer.options.meta.delegationDepth, 1)
@@ -425,12 +441,121 @@ test('PASS closes only after a fresh, isolated, read-only reviewer with evidence
   assert.equal(reviewer.disposed, true)
   assert.equal(reviewer.restrictions.length, 1)
   assert.ok(reviewer.restrictions[0].deny.includes('write'))
-  assert.ok(reviewer.restrictions[0].deny.includes('pwsh'))
+  assert.ok(reviewer.restrictions[0].deny.includes('cua_run_code'))
+  assert.ok(!reviewer.restrictions[0].deny.includes('pwsh'))
+  assert.ok(!reviewer.restrictions[0].deny.includes('bash'))
   assert.ok(!reviewer.restrictions[0].deny.includes('run_code'))
-  assert.match(JSON.stringify(reviewer.messages[0]), /独立|只读|evidence|PASS/)
+  assert.deepEqual(
+    reviewer.session.events.filter((event) => event.type === 'sandbox/mode' || event.type === 'approval/policy')
+      .map((event) => [event.type, event.data.mode ?? event.data.policy, event.data.source]),
+    [['sandbox/mode', 'workspace-write', 'delegation'], ['approval/policy', 'never', 'delegation']],
+  )
+  assert.ok(reviewer.messages.length === 1)
+  assert.ok(reviewer.session.events.indexOf(reviewer.session.events.find((event) => event.type === 'turn/start')) >
+    reviewer.session.events.findIndex((event) => event.type === 'approval/policy'))
+  const prompt = JSON.stringify(reviewer.messages[0])
+  assert.match(prompt, /fresh-context quality reviewer/)
+  assert.match(prompt, /ISOLATED VERIFICATION WORKSPACE/)
+  assert.match(prompt, /workspace-write confinement/)
+  assert.match(prompt, /improvements/)
+  assert.match(prompt, /innovations/)
+  assert.match(prompt, /NEVER block PASS/)
+  assert.match(prompt, /\/workspace\/project-a/)
   const stopped = await h.service.status('s1')
   assert.equal(stopped.enabled, false)
   assert.equal(stopped.lastStop.reason, 'verified-pass')
+  assert.equal(h.delivered.length, 1)
+  assert.equal(h.delivered[0].agentId, 's1')
+  assert.equal(h.delivered[0].message.role, 'user')
+  assert.match(noticeText(h.delivered[0]), /独立复核.*通过/)
+  assert.match(noticeText(h.delivered[0]), /Inspected the delivered files and verified the acceptance criteria/)
+  assert.match(noticeText(h.delivered[0]), /README\.md documents install\/use/)
+})
+
+test('PASS carries normalized non-blocking improvements and innovations without opening rework', async (t) => {
+  const advisoryPass = {
+    ...PASS,
+    improvements: [
+      { title: '收紧键盘焦点环', why: '截图中焦点不够醒目', benefit: '键盘用户更容易定位', approach: '使用 :focus-visible 提高对比度', risk: '低；仅样式调整' },
+      '补充中文安装示例',
+    ],
+    innovations: [
+      { title: '命令面板快捷入口', idea: '为持续模式加入可搜索的命令项', benefit: '熟练用户无需展开菜单', approach: '复用现有控制 API 注册命令', risk: '中；需要额外交互测试' },
+    ],
+  }
+  const h = await enabledWithGoal(t, (rec) => rec.verdict(advisoryPass))
+  await h.goals.complete(h.agent)
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 1 && h.delivered.length === 1, { label: 'advisory PASS closes and delivers its report' })
+  const status = await h.service.status('s1')
+  assert.equal(status.lastStop.reason, 'verified-pass')
+  assert.equal(h.reviewers.length, 1)
+  assert.deepEqual(status.review.improvements, [
+    {
+      title: '收紧键盘焦点环', why: '截图中焦点不够醒目', benefit: '键盘用户更容易定位',
+      approach: '使用 :focus-visible 提高对比度', risk: '低；仅样式调整',
+    },
+    { title: '补充中文安装示例', why: '', benefit: '', approach: '', risk: '' },
+  ])
+  assert.deepEqual(status.review.innovations, [
+    {
+      title: '命令面板快捷入口', idea: '为持续模式加入可搜索的命令项', benefit: '熟练用户无需展开菜单',
+      approach: '复用现有控制 API 注册命令', risk: '中；需要额外交互测试',
+    },
+  ])
+  assert.equal(h.delivered.length, 1)
+  const advisoryNotice = noticeText(h.delivered[0])
+  assert.match(advisoryNotice, /收紧键盘焦点环/)
+  assert.match(advisoryNotice, /命令面板快捷入口/)
+  assert.match(advisoryNotice, /可选|不阻塞/)
+})
+
+test('REVISE passes optional ideas to the rework agent without turning them into required defects', async (t) => {
+  const ideas = {
+    improvements: [{ title: '统一按钮文案', why: '两处术语不一致', benefit: '降低理解成本', approach: '统一为持续模式', risk: '低' }],
+    innovations: [{ title: '语音切换', idea: '用语音指令切换持续模式', benefit: '解放双手', approach: '复用语音入口', risk: '中' }],
+  }
+  const h = await enabledWithGoal(t, (rec, index) => {
+    if (index === 0) rec.verdict({ verdict: 'revise', summary: '缺一个边界测试', issues: ['补齐取消路径测试'], evidence: ['复核了当前测试清单'], ...ideas })
+    else rec.verdict(PASS)
+  })
+  await h.goals.complete(h.agent)
+  await waitFor(() => h.reviewers.length === 1 && h.goals.get(h.agent).objective.startsWith('复核整改：'), { label: 'rework with ideas created' })
+  const objective = h.goals.get(h.agent).objective
+  assert.match(objective, /补齐取消路径测试/)
+  assert.match(objective, /可选改进与创新建议/)
+  assert.match(objective, /不是本次未通过的必需缺陷/)
+  assert.match(objective, /统一按钮文案/)
+  assert.match(objective, /语音切换/)
+  assert.equal((await h.service.status('s1')).review.improvements[0].title, '统一按钮文案')
+  assert.equal(h.delivered.length, 0)
+  await h.goals.complete(h.agent)
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2 && h.delivered.length === 1, { label: 'fresh reviewer closes after rework and delivers its report' })
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'verified-pass')
+  assert.equal(h.delivered.length, 1)
+})
+
+test('reviewer fails closed before prompting if sandbox confinement cannot be recorded', async (t) => {
+  let followups = 0
+  const h = await enabledWithGoal(t, (rec) => { followups += 1; rec.verdict(PASS) }, { maxReviewFailures: 2 })
+  const createReviewer = h.agents.create
+  h.agents.create = async (options) => {
+    const created = await createReviewer(options)
+    h.reviewers.at(-1).session.append = () => { throw new Error('policy append refused') }
+    return created
+  }
+  await h.goals.complete(h.agent)
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2 && h.delivered.length === 1, { label: 'unconfined reviewer rejected and fallback reported', timeoutMs: 1500 })
+  assert.equal(followups, 0)
+  assert.equal((await h.service.status('s1')).lastStop.reason, 'review-unavailable')
+  assert.match(h.logs.join('\n'), /policy append refused/)
+  assert.equal(h.delivered.length, 1)
+  assert.match(noticeText(h.delivered[0]), /独立复核.*(?:不可用|未完成)/)
+  assert.match(noticeText(h.delivered[0]), /持续模式已关闭|连续模式也已关闭/)
+  for (const reviewer of h.reviewers) {
+    assert.equal(reviewer.messages.length, 0)
+    assert.equal(reviewer.disposed, true)
+    assert.equal(existsSync(reviewer.options.meta.cwd), false)
+  }
 })
 
 test('PASS without non-blank evidence is never accepted; reviewer failures exhaust safely', async (t) => {
@@ -465,7 +590,7 @@ test('REVISE creates a separate rework goal with findings; only a subsequent fre
   assert.equal(h.goals.get(h.agent).phase, 'active')
   assert.match(h.goals.get(h.agent).objective, /补充失败路径回归测试/)
   await h.goals.complete(h.agent)
-  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2, { label: 'fresh reviewer verifies rework' })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2 && h.delivered.length === 1, { label: 'fresh reviewer verifies rework' })
   assert.equal((await h.service.status('s1')).lastStop.reason, 'verified-pass')
   assert.notEqual(h.reviewers[0].session, h.reviewers[1].session)
 })
@@ -557,6 +682,7 @@ test('turning OFF during a hanging reviewer creation returns immediately and dis
   assert.equal(off.enabled, false)
   release(late)
   await waitFor(() => late.disposed === true, { label: 'late handle disposed after OFF' })
+  assert.equal(h.delivered.length, 0)
 })
 
 test('status reports companion dependency missing, outdated, incompatible and ready states', async (t) => {
@@ -568,15 +694,16 @@ test('status reports companion dependency missing, outdated, incompatible and re
   await mkdir(join(pkgDir, 'lib'), { recursive: true })
   await writeFile(join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-task-reliability', version: '0.4.14' }))
   assert.equal((await h.service.status('s1')).companion.status, 'outdated')
-  await writeFile(join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-task-reliability', version: '0.4.15' }))
+  await writeFile(join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-task-reliability', version: '0.4.17' }))
   await writeFile(join(pkgDir, 'lib', 'verify.js'), 'agent.steer(userMessage(DIRECT_CONTINUE_TEXT(draft)))')
   await writeFile(join(pkgDir, 'lib', 'events.js'), 'const legacy = true')
   assert.equal((await h.service.status('s1')).companion.status, 'incompatible')
-  await writeFile(join(pkgDir, 'lib', 'events.js'), 'function autoTaskBelongsToGoal() { return true }')
+  await writeFile(join(pkgDir, 'lib', 'events.js'), 'function autoTaskBelongsToGoal() { return true }; continuousModeOwnsSession')
+  await writeFile(join(pkgDir, 'lib', 'goal-guard.js'), 'function continuousModeOwnsSession() { return false }')
   const ok = (await h.service.status('s1')).companion
   assert.equal(ok.status, 'ok')
   assert.equal(ok.compatible, true)
-  assert.equal(ok.version, '0.4.15')
+  assert.equal(ok.version, '0.4.17')
 })
 
 test('pause keeps the switch ON and resume re-arms the same native goal through control API', async (t) => {
@@ -609,9 +736,50 @@ test('status exposes structured independent review verdict, issues and evidence'
   assert.deepEqual(state.review.evidence, ['tests/edge.test.mjs missing'])
   await waitFor(() => h.service.records.get('s1') && h.goals.get(h.agent)?.objective?.startsWith('复核整改：'), { label: 'rework goal created' })
   await h.goals.complete(h.agent)
-  await waitFor(async () => !(await h.service.status('s1')).enabled, { label: 'second review pass closes' })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.delivered.length === 1, { label: 'second review pass closes' })
   state = await h.service.status('s1')
   assert.equal(state.lastStop.reason, 'verified-pass')
   assert.equal(state.review.outcome, 'pass')
   assert.equal(state.review.evidence.length, 1)
+})
+
+test('a blocked independent review is delivered to the parent so it can report the unresolved condition', async (t) => {
+  const blocked = {
+    verdict: 'blocked',
+    summary: '缺少私有证书，无法验证真实签名链路。',
+    issues: [],
+    evidence: ['检查了工作区和测试夹具，没有可用证书。'],
+  }
+  const h = await enabledWithGoal(t, (rec) => rec.verdict(blocked))
+  await h.goals.complete(h.agent)
+  await waitFor(async () => h.delivered.length === 1 && (await h.service.status('s1')).lastStop?.reason === 'review-blocked', { label: 'blocked report delivered' })
+  const notice = noticeText(h.delivered[0])
+  assert.match(notice, /受阻|阻塞/)
+  assert.match(notice, /缺少私有证书/)
+  assert.match(notice, /检查了工作区和测试夹具/)
+  assert.match(notice, /持续模式已关闭|连续模式也已关闭/)
+  assert.equal((await h.service.status('s1')).enabled, false)
+})
+
+test('an exhausted rework budget delivers the final unresolved review to the parent exactly once', async (t) => {
+  const revise = {
+    verdict: 'revise',
+    summary: '仍缺少取消路径的回归验证。',
+    issues: ['补齐取消路径的回归测试'],
+    evidence: ['复核了最新测试清单，仍未覆盖取消。'],
+  }
+  const h = await enabledWithGoal(t, (rec) => rec.verdict(revise), { maxIterations: 1 })
+  await h.goals.complete(h.agent)
+  await waitFor(() => h.reviewers.length === 1 && h.goals.get(h.agent)?.objective?.startsWith('复核整改：'), { label: 'first revision starts rework' })
+  assert.equal(h.delivered.length, 0)
+  await h.goals.complete(h.agent)
+  await waitFor(async () => h.delivered.length === 1 && (await h.service.status('s1')).lastStop?.reason === 'iteration-budget', { label: 'budget-stop report delivered' })
+  const notice = noticeText(h.delivered[0])
+  assert.match(notice, /整改上限/)
+  assert.match(notice, /仍缺少取消路径的回归验证/)
+  assert.match(notice, /补齐取消路径的回归测试/)
+  assert.match(notice, /持续模式已关闭|连续模式也已关闭/)
+  assert.equal((await h.service.status('s1')).enabled, false)
+  await flush(h.service)
+  assert.equal(h.delivered.length, 1)
 })

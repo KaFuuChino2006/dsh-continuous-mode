@@ -1,4 +1,4 @@
-# Local patch for dsh-task-reliability 0.4.16
+# Local patch for dsh-task-reliability 0.4.17
 
 This directory is the MIT-licensed `dsh-task-reliability@0.4.15` distribution
 with the following local changes:
@@ -42,5 +42,20 @@ with the following local changes:
 - Regression coverage: `test/task-reliability-goal-guard.test.mjs` and the
   full 41-test suite cover these stop conditions.
 
-The local companion patch is versioned `0.4.16`; the `dsh-continuous-mode`
-package version is `1.12.0`.
+### 0.4.17 — yield to continuous mode ownership
+
+- `lib/goal-guard.js`: publish/read the process-wide
+  `dsh.continuous-mode.ownership.v1` registry and add
+  `continuousModeOwnsSession()`. Auto-task gating now fails closed with
+  `reason: 'continuous-mode'` while the session is owned by continuous mode;
+  manual tasks remain independent.
+- `lib/events.js`: an owned session retires a pre-existing automatic task once
+  (`stopReason: 'continuous-mode'`) and never registers another duplicate task.
+- `lib/verify.js`: every automatic verification/wakeup path preserves the
+  `continuous-mode` stop reason instead of misreporting a missing Goal.
+- `test/task-reliability-ownership.test.mjs`: covers root-service registration,
+  stale-entry isolation, manual-task independence, and owned-session
+  de-duplication.
+
+The local companion patch is versioned `0.4.17`; the `dsh-continuous-mode`
+package version is `1.13.1`.
