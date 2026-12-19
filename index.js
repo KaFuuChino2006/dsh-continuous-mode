@@ -61,11 +61,14 @@ const AUDIT_OBJECTIVE_PREFIX = '独立复查与打磨：'
 const REWORK_OBJECTIVE_PREFIX = '复核整改：'
 const REWORK_MARKER = '\n\n【独立复核未通过，整改要求】\n'
 const AUTO_ENABLE_TOOL = 'continuous_mode_enable'
-// Reviewers inherit the parent's read tools and get shell access for real
-// verification, but only inside a fresh workspace-write scratch directory.
-// Direct file editors, desktop control and delegation stay unavailable; every
-// approval would be denied by the pinned `never` policy. Deny names are
+// Reviewers inherit read tools, with shell execution confined to the pinned
+// read-only sandbox. Every approval is denied deterministically. Direct file
+// editors, desktop control and delegation remain unavailable. Deny names are
 // accepted by tools.restrict() even when a tool is not registered.
+const REVIEWER_LABEL = '独立质量复核'
+const REVIEWER_PROVIDER = 'continuous-mode'
+const REVIEWER_DESCRIPTOR_VERSION = 3
+const REVIEWER_CATALOG_VERSION = 1
 const REVIEWER_DENIED_TOOLS = Object.freeze([
   'write', 'edit', 'apply_patch', 'delete_file', 'move_file',
   'cua_run_code',
@@ -297,7 +300,7 @@ function reviewPromptFor(objective, request, report, environment = {}) {
     'You are an independent, fresh-context quality reviewer and product improvement consultant for a completed work goal.',
     'You did not take part in the work. Treat the executor report below as an untrusted claim, not evidence. Inspect the real artifacts, rendered output, and logs yourself; run real checks where feasible instead of trusting the report.',
     originalWorkspace ? `ORIGINAL WORKSPACE (evidence under review; do not modify it):\n${originalWorkspace}` : '',
-    verificationWorkspace ? `ISOLATED VERIFICATION WORKSPACE (writable scratch):\n${verificationWorkspace}\nYour shell tools run with workspace-write confinement and approvals disabled. Write temporary probes, copied fixtures, build outputs, test reports, and screenshots only inside this scratch directory. Never try to modify the original workspace, change its permissions, install into it, or bypass confinement. You may copy the relevant project or fixtures into scratch and execute tests, builds, scripts, or browser automation there when the available tools permit it. Use read-only tools on the original for inspection. Never claim to have run a command, interacted with a UI, or opened a screenshot you did not actually run or inspect; state any verification limitation explicitly.` : '',
+    verificationWorkspace ? `ISOLATED VERIFICATION WORKSPACE (read-only sandbox; disposable empty directory):\n${verificationWorkspace}\nYour session is pinned to read-only sandbox mode with approvals disabled. Do not write files, create build outputs, install packages, modify the original workspace, change permissions, or attempt to escalate. Inspect the original artifacts with read-only tools and logs, and run only non-mutating checks that need no filesystem writes. If a check needs a write, explicitly report that it could not be executed under the read-only review policy instead of attempting a workaround. Never claim to have run a command, interacted with a UI, or opened a screenshot you did not actually run or inspect; state any verification limitation explicitly.` : '',
     '',
     `ORIGINAL USER REQUEST:\n${clip(request, 6000)}`,
     '',
@@ -908,10 +911,7 @@ export class ContinuousModeService {
       run.cancelled = true
       run.wake?.()
       this.reviewRuns.delete(sessionId)
-      try {
-        const disposed = run.handle?.dispose?.()
-        if (disposed && typeof disposed.catch === 'function') disposed.catch(() => {})
-      } catch {}
+      void this.releaseReviewer(run)
     }
     const timer = this.retryTimers.get(sessionId)
     if (timer) {
@@ -942,116 +942,233 @@ export class ContinuousModeService {
     } catch {}
   }
 
+  async cleanupReviewer(handle, childId, workspace) {
+    if (handle) {
+      try { await handle.dispose?.() } catch (error) {
+        this.logger.warn?.('[continuous-mode] reviewer disposal failed: ' + errorText(error))
+      }
+    }
+    if (childId) {
+      try {
+        const registry = this.ctx?.get?.('workspaceRegistry')
+        if (typeof registry?.archiveSession === 'function') {
+          await registry.archiveSession(childId, { stopActivity: true })
+        }
+      } catch (error) {
+        this.logger.warn?.('[continuous-mode] reviewer archive failed: ' + errorText(error))
+      }
+    }
+    if (workspace) {
+      try { await rm(workspace, { recursive: true, force: true }) } catch {}
+    }
+  }
+
+  async releaseReviewer(run) {
+    const reviewer = run?.reviewer
+    if (!reviewer) return
+    run.reviewer = undefined
+    if (run.handle === reviewer.handle) run.handle = undefined
+    await this.cleanupReviewer(reviewer.handle, reviewer.childId, reviewer.workspace)
+  }
+
   async waitForReviewer(agent, objective, run) {
     if (!this.supportsBlindReview()) throw new Error('native agent factory is unavailable')
-    const sessionId = `quality-review-${randomUUID().replace(/-/g, '').slice(0, 20)}`
-    const model = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
-    const createdOptions = { ...(agent?.options ?? {}) }
-    delete createdOptions.provider
-    delete createdOptions.model
-    delete createdOptions.reasoningEffort
-    const agentOptions = { ...createdOptions, ...(model ?? {}), subagentDepth: 1 }
-    const header = agent?.session?.header ?? {}
-    const originalWorkspace = typeof header.cwd === 'string' && header.cwd ? header.cwd : ''
-    let composedPreset
-    try {
-      composedPreset = this.ctx?.get?.('agentPresets')?.composedPreset?.(agent.ctx)
-    } catch {}
-    const meta = {
-      ...(typeof composedPreset === 'string' && composedPreset ? { agentPreset: composedPreset } : {}),
-      parentSession: agent.id,
-      origin: 'subagent',
-      delegationDepth: 1,
-    }
-    let verificationWorkspace
     let timer
-    let handle
-    let createPromise
     try {
-      verificationWorkspace = await mkdtemp(join(tmpdir(), 'dsh-quality-review-'))
-      meta.cwd = verificationWorkspace
-      const cancelled = new Promise((resolve) => { run.wake = resolve })
-      const timeout = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`review timed out after ${this.reviewLimits.reviewTimeoutMs}ms`)), this.reviewLimits.reviewTimeoutMs)
-      })
-      createPromise = Promise.resolve().then(() => this.agents.create({
-        sessionId,
-        meta,
-        agentOptions,
-        setup: async (childCtx) => {
-          const presets = childCtx?.get?.('agentPresets')
-          if (typeof presets?.composeFrom === 'function') {
-            await presets.composeFrom(childCtx, agent.ctx)
-          }
-          const tools = childCtx?.tools ?? childCtx?.get?.('tools')
-          if (typeof tools?.restrict !== 'function') {
-            throw new Error('reviewer tool restriction is unavailable')
-          }
-          // Inherited read tools stay usable; shell execution is additionally
-          // confined by the per-reviewer policy appended below. Direct file
-          // editors, desktop control and delegation remain denied.
-          tools.restrict({ deny: [...REVIEWER_DENIED_TOOLS] })
-        },
-      }))
-      handle = await Promise.race([createPromise, timeout, cancelled])
-      if (run.cancelled || this.disposed) {
-        if (handle) {
-          try { await handle.dispose?.() } catch {}
-        } else {
-          createPromise.then((late) => late?.dispose?.()).catch(() => {})
+      let reviewer = run.reviewer
+      if (!reviewer) {
+        const sessionId = `quality-review-${randomUUID().replace(/-/g, '').slice(0, 20)}`
+        const model = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
+        const createdOptions = { ...(agent?.options ?? {}) }
+        delete createdOptions.provider
+        delete createdOptions.model
+        delete createdOptions.reasoningEffort
+        const agentOptions = { ...createdOptions, ...(model ?? {}), subagentDepth: 1 }
+        const header = agent?.session?.header ?? {}
+        const originalWorkspace = typeof header.cwd === 'string' && header.cwd ? header.cwd : ''
+        let composedPreset
+        try {
+          composedPreset = this.ctx?.get?.('agentPresets')?.composedPreset?.(agent.ctx)
+        } catch {}
+        const meta = {
+          ...(typeof composedPreset === 'string' && composedPreset ? { agentPreset: composedPreset } : {}),
+          parentSession: agent.id,
+          origin: 'subagent',
+          delegationDepth: 1,
         }
-        return null
+        let verificationWorkspace
+        let createdHandle
+        let createPromise
+        try {
+          verificationWorkspace = await mkdtemp(join(tmpdir(), 'dsh-quality-review-'))
+          meta.cwd = verificationWorkspace
+          createPromise = Promise.resolve().then(() => this.agents.create({
+            sessionId,
+            meta,
+            agentOptions,
+            // DSH 0.3 rc4 treats setup(ctx, child) as the unpublished commit:
+            // descriptor and inherited sandbox policy must be durable before
+            // the child can publish or start its first turn.
+            setup: async (childCtx, child) => {
+              const presets = childCtx?.get?.('agentPresets')
+              if (typeof presets?.composeFrom === 'function') {
+                await presets.composeFrom(childCtx, agent.ctx)
+              }
+              const tools = childCtx?.tools ?? childCtx?.get?.('tools')
+              if (typeof tools?.restrict !== 'function') {
+                throw new Error('reviewer tool restriction is unavailable')
+              }
+              tools.restrict({ deny: [...REVIEWER_DENIED_TOOLS] })
+              const reviewerSession = child?.session
+              if (typeof reviewerSession?.append !== 'function') {
+                throw new Error('reviewer descriptor and sandbox policy cannot be recorded')
+              }
+              reviewerSession.append('subagent/descriptor', {
+                version: REVIEWER_DESCRIPTOR_VERSION,
+                mode: 'one-shot',
+                provider: REVIEWER_PROVIDER,
+                label: REVIEWER_LABEL,
+              })
+              reviewerSession.append('sandbox/mode', { mode: 'read-only', source: 'delegation' })
+              reviewerSession.append('approval/policy', { policy: 'never', source: 'delegation' })
+            },
+          }))
+          const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`review timed out after ${this.reviewLimits.reviewTimeoutMs}ms`)), this.reviewLimits.reviewTimeoutMs)
+          })
+          const cancelled = new Promise((resolve) => { run.wake = resolve })
+          try {
+            createdHandle = await Promise.race([createPromise, timeout, cancelled])
+          } catch (error) {
+            if (!createdHandle) {
+              createPromise.then((late) => {
+                const lateId = late?.agent?.session?.header?.id ?? late?.agent?.id
+                return this.cleanupReviewer(late, lateId, verificationWorkspace)
+              }).catch(() => {})
+            }
+            throw error
+          } finally {
+            if (timer) { clearTimeout(timer); timer = undefined }
+            run.wake = undefined
+          }
+          if (run.cancelled || this.disposed) {
+            if (createdHandle) {
+              const childId = createdHandle?.agent?.session?.header?.id ?? createdHandle?.agent?.id
+              await this.cleanupReviewer(createdHandle, childId, verificationWorkspace)
+            } else {
+              try { await rm(verificationWorkspace, { recursive: true, force: true }) } catch {}
+              createPromise.then((late) => {
+                const lateId = late?.agent?.session?.header?.id ?? late?.agent?.id
+                return this.cleanupReviewer(late, lateId, undefined)
+              }).catch(() => {})
+            }
+            return null
+          }
+          const reviewerSession = createdHandle?.agent?.session
+          const childId = reviewerSession?.header?.id ?? createdHandle?.agent?.id ?? sessionId
+          const childCreatedAt = reviewerSession?.header?.createdAt
+          if (!Number.isFinite(childCreatedAt)) {
+            await this.cleanupReviewer(createdHandle, childId, verificationWorkspace)
+            throw new Error('reviewer header has no durable creation timestamp')
+          }
+          try {
+            const titleService = this.ctx?.get?.('sessionTitle')
+            if (typeof titleService?.rename === 'function') {
+              await titleService.rename(reviewerSession, REVIEWER_LABEL)
+            }
+            if (typeof agent?.session?.append !== 'function') {
+              throw new Error('parent session cannot register reviewer catalog entry')
+            }
+            agent.session.append('subagent/catalog', {
+              version: REVIEWER_CATALOG_VERSION,
+              childId,
+              childCreatedAt,
+              mode: 'one-shot',
+              label: REVIEWER_LABEL,
+            })
+          } catch (error) {
+            await this.cleanupReviewer(createdHandle, childId, verificationWorkspace)
+            throw error
+          }
+          reviewer = { handle: createdHandle, childId, workspace: verificationWorkspace, turns: 0 }
+          run.reviewer = reviewer
+          run.handle = createdHandle
+        } catch (error) {
+          if (!createdHandle && verificationWorkspace) {
+            try { await rm(verificationWorkspace, { recursive: true, force: true }) } catch {}
+          }
+          throw error
+        }
       }
-      // Pin the policy before the reviewer can take a turn. The original
-      // project is evidence, not a writable target: shell builds and probes
-      // may write only in the fresh verification workspace. Escalation asks
-      // are denied deterministically. Fail closed if the session cannot record
-      // these overrides, rather than silently running with weaker defaults.
-      const reviewerSession = handle?.agent?.session
-      if (typeof reviewerSession?.append !== 'function') {
-        throw new Error('reviewer sandbox policy cannot be recorded')
-      }
-      reviewerSession.append('sandbox/mode', { mode: 'workspace-write', source: 'delegation' })
-      reviewerSession.append('approval/policy', { policy: 'never', source: 'delegation' })
-      run.handle = handle
+
+      const handle = reviewer.handle
       const report = lastAssistantText(agent.session)
       const request = latestHumanRequest(agent.session, objective)
+      const retryNotice = reviewer.turns > 0
+        ? '\n\nRETRY INSTRUCTION: An earlier reply in this same reviewer session was not accepted as a valid final verdict. Re-evaluate from actual evidence and return one corrected JSON object matching the schema. Do not repeat an invalid reply or invent evidence.'
+        : ''
       const prompt = reviewPromptFor(objective, request, report, {
-        originalWorkspace,
-        verificationWorkspace,
-      })
+        originalWorkspace: agent?.session?.header?.cwd ?? '',
+        verificationWorkspace: reviewer.workspace,
+      }) + retryNotice
+      reviewer.turns += 1
       const startIndex = sessionEventsOf(handle.agent.session).length
+      let submitted = false
+      let timedOut = false
+      let idleSettled = false
+      const cancelled = new Promise((resolve) => { run.wake = resolve })
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          reject(new Error(`review timed out after ${this.reviewLimits.reviewTimeoutMs}ms`))
+        }, this.reviewLimits.reviewTimeoutMs)
+      })
       const idle = Promise.resolve()
-        .then(() => handle.agent.followup(reviewUserMessage(prompt)))
+        .then(() => {
+          handle.agent.followup(reviewUserMessage(prompt))
+          submitted = true
+        })
         .then(() => handle.agent.whenIdle())
-      await Promise.race([idle, timeout, cancelled])
+        .then(() => { idleSettled = true })
+      try {
+        await Promise.race([idle, timeout, cancelled])
+      } catch (error) {
+        if (timedOut && !run.cancelled && !this.disposed) {
+          // Stop only the timed-out attempt, wait briefly for quiescence, and
+          // reuse this same registered reviewer for the bounded retry when it
+          // settles. No new catalog row or orphan is created for each timeout.
+          if (typeof handle.agent.cancel === 'function') {
+            try { handle.agent.cancel({ kind: 'parent' }) } catch {}
+          }
+          await Promise.race([
+            idle.catch(() => {}),
+            new Promise((resolve) => {
+              const grace = setTimeout(resolve, 2000)
+              grace.unref?.()
+            }),
+          ])
+          if (!idleSettled) await this.releaseReviewer(run)
+        } else if (!submitted) {
+          await this.releaseReviewer(run)
+        }
+        throw error
+      } finally {
+        if (timer) { clearTimeout(timer); timer = undefined }
+        run.wake = undefined
+      }
       if (run.cancelled || this.disposed) return null
       const outcome = reviewerTurnOutcome(handle.agent.session, startIndex)
       if (!outcome.ok) throw new Error(outcome.error)
       const verdict = parseReviewVerdict(outcome.text)
       if (!verdict) throw new Error('reviewer returned no valid JSON verdict')
+      await this.releaseReviewer(run)
       return verdict
-    } catch (error) {
-      // agents.create() does not accept our cancellation signal. If deadline,
-      // cancellation or an error wins while creation is pending, attach a
-      // cleanup to the late handle without blocking the retry loop.
-      if (!handle && createPromise) {
-        createPromise.then((late) => late?.dispose?.()).catch(() => {})
-      }
-      throw error
     } finally {
       if (timer) clearTimeout(timer)
       run.wake = undefined
-      run.handle = undefined
-      if (handle) {
-        try { await handle.dispose?.() } catch {}
-      }
-      if (verificationWorkspace) {
-        try { await rm(verificationWorkspace, { recursive: true, force: true }) } catch {}
-      }
+      if (run.cancelled || this.disposed) await this.releaseReviewer(run)
     }
   }
-
   async stopAfterReview(agent, rec, reason, detail) {
     if (this.disposed || this.records.get(agent.id) !== rec) return
     rec.reviewing = false
@@ -1201,10 +1318,7 @@ export class ContinuousModeService {
       await this.stopAfterReview(agent, rec, 'review-error', errorText(error))
     } finally {
       if (this.reviewRuns.get(sessionId) === run) this.reviewRuns.delete(sessionId)
-      if (run.handle) {
-        try { await run.handle.dispose?.() } catch {}
-        run.handle = undefined
-      }
+      await this.releaseReviewer(run)
     }
   }
 

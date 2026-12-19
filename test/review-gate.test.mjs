@@ -29,6 +29,8 @@ function makeHarness() {
   const teamCalls = []
   const teamControl = { failures: 0 }
   const delivered = []
+  const renamedSessions = []
+  const archivedSessions = []
   const logger = { warn: (message) => logs.push(message), info: () => {} }
 
   const emit = (name, ...args) => {
@@ -154,6 +156,11 @@ function makeHarness() {
       snapshotEvents(from = 0, to = this.seq) {
         return this.events.filter((event) => event.seq >= from && event.seq < to)
       },
+      append(type, data) {
+        const event = { seq: this.seq++, type, data }
+        this.events.push(event)
+        return event
+      },
     }
     const agent = {
       id,
@@ -211,8 +218,21 @@ function makeHarness() {
       teamPersisted.set(agent.id, enabled)
     },
   }
+  const sessionTitle = {
+    async rename(session, title) {
+      renamedSessions.push({ id: session.id, title })
+      session.append('session/title', { title, messageSeqs: [], source: { kind: 'user' } })
+    },
+  }
+  const workspaceRegistry = {
+    async archiveSession(id, options = {}) {
+      archivedSessions.push({ id, ...options })
+    },
+  }
+  const optionalServices = new Map([['sessionTitle', sessionTitle], ['workspaceRegistry', workspaceRegistry]])
   const ctx = {
     agents, goals, agentTeams, systemPrompt, webServer, tools, logger, on,
+    get(name) { return optionalServices.get(name) },
     effect(setup) {
       const dispose = setup()
       return () => dispose?.()
@@ -235,7 +255,7 @@ function makeHarness() {
     emit('session/event', agent.session, event)
   }
 
-  return { ctx, emit, goals, goalsByAgent, agents, addAgent, addHuman, addRound, endTurn, promptSections, routes, registeredTools, logs, teamModes, teamPersisted, teamCalls, teamControl, delivered }
+  return { ctx, emit, goals, goalsByAgent, agents, addAgent, addHuman, addRound, endTurn, promptSections, routes, registeredTools, logs, teamModes, teamPersisted, teamCalls, teamControl, delivered, renamedSessions, archivedSessions, sessionTitle, workspaceRegistry }
 }
 
 async function makeService(t, options = {}, sharedHarness) {
@@ -264,40 +284,51 @@ async function makeService(t, options = {}, sharedHarness) {
 // retries, pending verdicts, cancellation and disposal without calling an LLM.
 function attachReviewFactory(h) {
   const reviewers = []
+  let nextCreatedAt = 1760000000000
   h.agents.create = async (options) => {
+    const index = reviewers.length
     const session = {
       id: options.sessionId,
+      seq: 0,
+      header: {
+        id: options.sessionId,
+        cwd: options.meta.cwd,
+        createdAt: nextCreatedAt++,
+        origin: 'subagent',
+        delegationDepth: 1,
+      },
       events: [],
       snapshotEvents() { return this.events },
-      append(type, data) { this.events.push({ seq: this.events.length, type, data }) },
+      append(type, data) {
+        const event = { seq: this.seq++, type, data }
+        this.events.push(event)
+        return event
+      },
     }
-    let resolveIdle
-    const idle = new Promise((resolve) => { resolveIdle = resolve })
+    let resolveIdle = () => {}
+    let idle = Promise.resolve()
     const record = {
       options,
       session,
       messages: [],
       disposed: false,
-      finished: false,
+      finished: true,
+      turns: 0,
       restrictions: [],
       finish(text) {
         if (record.finished) throw new Error('reviewer already finished')
         record.finished = true
-        session.events.push({
-          seq: session.events.length,
-          type: 'assistant/message',
-          data: { message: { role: 'assistant', content: [{ type: 'text', text }] } },
-        })
-        session.events.push({ seq: session.events.length, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+        const turn = record.turns
+        session.append('assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text }] } })
+        session.append('turn/end', { turn, reason: { kind: 'completed' } })
         resolveIdle()
       },
       fail(kind = 'error', message = 'reviewer failed') {
         if (record.finished) throw new Error('reviewer already finished')
         record.finished = true
-        session.events.push({
-          seq: session.events.length,
-          type: 'turn/end',
-          data: { turn: 1, reason: kind === 'error' ? { kind, error: { message } } : { kind, reason: { kind: 'disposed' } } },
+        session.append('turn/end', {
+          turn: record.turns,
+          reason: kind === 'error' ? { kind, error: { message } } : { kind, reason: { kind: 'disposed' } },
         })
         resolveIdle()
       },
@@ -306,12 +337,23 @@ function attachReviewFactory(h) {
     const agent = {
       id: options.sessionId,
       session,
+      status: 'idle',
       async followup(message) {
         record.messages.push(message)
-        session.events.push({ seq: session.events.length, type: 'turn/start', data: { turn: 1 } })
-        await h.onReviewerFollowup?.(record, reviewers.length - 1, message)
+        record.turns += 1
+        record.finished = false
+        agent.status = 'running'
+        idle = new Promise((resolve) => { resolveIdle = () => { agent.status = 'idle'; resolve() } })
+        session.append('turn/start', { turn: record.turns })
+        await h.onReviewerFollowup?.(record, index, message)
       },
       whenIdle() { return idle },
+      cancel(cause) {
+        if (record.finished) return
+        record.finished = true
+        session.append('turn/end', { turn: record.turns, reason: { kind: 'cancelled', reason: cause } })
+        resolveIdle()
+      },
     }
     const restrictions = []
     if (options.setup) {
@@ -323,7 +365,7 @@ function attachReviewFactory(h) {
             return () => {}
           },
         },
-      })
+      }, agent)
     }
     record.restrictions = restrictions
     const handle = {
@@ -332,6 +374,7 @@ function attachReviewFactory(h) {
       async dispose() {
         record.disposed = true
         handle.disposed = true
+        agent.status = 'disposed'
       },
     }
     record.handle = handle
@@ -427,7 +470,7 @@ test('PASS closes only after a fresh, evidence-driven reviewer with sandboxed ex
   })
   await h.goals.complete(h.agent)
   await waitFor(() => h.reviewers.length === 1, { label: 'fresh reviewer created' })
-  await waitFor(async () => !(await h.service.status('s1')).enabled && followups === 1 && h.delivered.length === 1, { label: 'verified close and delivered report' })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && followups === 1 && h.delivered.length === 1 && h.reviewers[0]?.disposed && h.archivedSessions.length === 1, { label: 'verified close and delivered report' })
   const reviewer = h.reviewers[0]
   assert.notEqual(reviewer.session, h.agent.session)
   assert.notEqual(reviewer.options.meta.cwd, '/workspace/project-a')
@@ -448,15 +491,30 @@ test('PASS closes only after a fresh, evidence-driven reviewer with sandboxed ex
   assert.deepEqual(
     reviewer.session.events.filter((event) => event.type === 'sandbox/mode' || event.type === 'approval/policy')
       .map((event) => [event.type, event.data.mode ?? event.data.policy, event.data.source]),
-    [['sandbox/mode', 'workspace-write', 'delegation'], ['approval/policy', 'never', 'delegation']],
+    [['sandbox/mode', 'read-only', 'delegation'], ['approval/policy', 'never', 'delegation']],
   )
+  assert.deepEqual(
+    reviewer.session.events.find((event) => event.type === 'subagent/descriptor')?.data,
+    { version: 3, mode: 'one-shot', provider: 'continuous-mode', label: '独立质量复核' },
+  )
+  assert.deepEqual(h.renamedSessions, [{ id: reviewer.session.id, title: '独立质量复核' }])
+  assert.equal(reviewer.session.events.find((event) => event.type === 'session/title')?.data?.source?.kind, 'user')
+  assert.deepEqual(
+    h.agent.session.events.filter((event) => event.type === 'subagent/catalog').map((event) => event.data),
+    [{ version: 1, childId: reviewer.session.id, childCreatedAt: reviewer.session.header.createdAt, mode: 'one-shot', label: '独立质量复核' }],
+  )
+  assert.ok(h.agent.session.events.findIndex((event) => event.type === 'subagent/catalog') <
+    reviewer.session.events.findIndex((event) => event.type === 'turn/start'))
+  assert.deepEqual(h.archivedSessions, [{ id: reviewer.session.id, stopActivity: true }])
   assert.ok(reviewer.messages.length === 1)
   assert.ok(reviewer.session.events.indexOf(reviewer.session.events.find((event) => event.type === 'turn/start')) >
     reviewer.session.events.findIndex((event) => event.type === 'approval/policy'))
   const prompt = JSON.stringify(reviewer.messages[0])
   assert.match(prompt, /fresh-context quality reviewer/)
   assert.match(prompt, /ISOLATED VERIFICATION WORKSPACE/)
-  assert.match(prompt, /workspace-write confinement/)
+  assert.match(prompt, /read-only sandbox mode with approvals disabled/)
+  assert.match(prompt, /non-mutating checks/)
+  assert.doesNotMatch(prompt, /write temporary probes|copied fixtures/i)
   assert.match(prompt, /improvements/)
   assert.match(prompt, /innovations/)
   assert.match(prompt, /NEVER block PASS/)
@@ -485,7 +543,7 @@ test('PASS carries normalized non-blocking improvements and innovations without 
   }
   const h = await enabledWithGoal(t, (rec) => rec.verdict(advisoryPass))
   await h.goals.complete(h.agent)
-  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 1 && h.delivered.length === 1, { label: 'advisory PASS closes and delivers its report' })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 1 && h.delivered.length === 1 && h.reviewers[0].disposed && h.archivedSessions.length === 1, { label: 'advisory PASS closes and delivers its report' })
   const status = await h.service.status('s1')
   assert.equal(status.lastStop.reason, 'verified-pass')
   assert.equal(h.reviewers.length, 1)
@@ -534,37 +592,53 @@ test('REVISE passes optional ideas to the rework agent without turning them into
   assert.equal(h.delivered.length, 1)
 })
 
-test('reviewer fails closed before prompting if sandbox confinement cannot be recorded', async (t) => {
+test('reviewer fails closed before prompting if rc4 setup cannot record its descriptor and read-only policy', async (t) => {
   let followups = 0
+  let createAttempts = 0
+  const workspaces = []
   const h = await enabledWithGoal(t, (rec) => { followups += 1; rec.verdict(PASS) }, { maxReviewFailures: 2 })
-  const createReviewer = h.agents.create
   h.agents.create = async (options) => {
-    const created = await createReviewer(options)
-    h.reviewers.at(-1).session.append = () => { throw new Error('policy append refused') }
-    return created
+    createAttempts += 1
+    workspaces.push(options.meta.cwd)
+    const session = {
+      id: options.sessionId,
+      header: { id: options.sessionId, createdAt: Date.now() },
+      // An unpublished setup failure must prevent the reviewer from ever
+      // receiving the prompt. Nothing is returned as a live handle.
+      append() { throw new Error('policy append refused') },
+    }
+    await options.setup({ tools: { restrict() {} } }, { id: options.sessionId, session })
+    throw new Error('unreachable')
   }
   await h.goals.complete(h.agent)
-  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2 && h.delivered.length === 1, { label: 'unconfined reviewer rejected and fallback reported', timeoutMs: 1500 })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && createAttempts === 2 && h.delivered.length === 1, { label: 'unconfined reviewer rejected and fallback reported', timeoutMs: 1500 })
   assert.equal(followups, 0)
   assert.equal((await h.service.status('s1')).lastStop.reason, 'review-unavailable')
   assert.match(h.logs.join('\n'), /policy append refused/)
   assert.equal(h.delivered.length, 1)
   assert.match(noticeText(h.delivered[0]), /独立复核.*(?:不可用|未完成)/)
   assert.match(noticeText(h.delivered[0]), /持续模式已关闭|连续模式也已关闭/)
-  for (const reviewer of h.reviewers) {
-    assert.equal(reviewer.messages.length, 0)
-    assert.equal(reviewer.disposed, true)
-    assert.equal(existsSync(reviewer.options.meta.cwd), false)
-  }
+  assert.equal(h.reviewers.length, 0)
+  assert.equal(h.renamedSessions.length, 0)
+  assert.equal(h.agent.session.events.filter((event) => event.type === 'subagent/catalog').length, 0)
+  assert.equal(workspaces.length, 2)
+  for (const workspace of workspaces) assert.equal(existsSync(workspace), false)
 })
 
 test('PASS without non-blank evidence is never accepted; reviewer failures exhaust safely', async (t) => {
   const h = await enabledWithGoal(t, (rec) => rec.verdict({ verdict: 'pass', summary: 'trust me', issues: [], evidence: ['   '] }), { maxReviewFailures: 2 })
   await h.goals.complete(h.agent)
-  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2, { label: 'unverified result closed safely', timeoutMs: 1000 })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 1 && h.reviewers[0].turns === 2 && h.reviewers[0].disposed && h.archivedSessions.length === 1, { label: 'unverified result closed safely', timeoutMs: 1500 })
   const status = await h.service.status('s1')
   assert.equal(status.lastStop.reason, 'review-unavailable')
   assert.match(h.logs.join('\n'), /no valid JSON verdict/i)
+  const reviewer = h.reviewers[0]
+  assert.equal(reviewer.messages.length, 2)
+  assert.match(JSON.stringify(reviewer.messages[1]), /RETRY INSTRUCTION/)
+  assert.equal(reviewer.disposed, true)
+  assert.deepEqual(h.archivedSessions, [{ id: reviewer.session.id, stopActivity: true }])
+  assert.equal(h.agent.session.events.filter((event) => event.type === 'subagent/catalog').length, 1)
+  assert.equal(existsSync(reviewer.options.meta.cwd), false)
 })
 
 test('an early PASS JSON followed by reviewer error or internal cancellation is rejected', async (t) => {
@@ -575,8 +649,11 @@ test('an early PASS JSON followed by reviewer error or internal cancellation is 
     else rec.fail('cancelled')
   }, { maxReviewFailures: 2 })
   await h.goals.complete(h.agent)
-  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 2, { label: 'both abnormal runs rejected', timeoutMs: 1200 })
+  await waitFor(async () => !(await h.service.status('s1')).enabled && h.reviewers.length === 1 && h.reviewers[0].turns === 2 && h.reviewers[0].disposed && h.archivedSessions.length === 1, { label: 'both abnormal runs rejected', timeoutMs: 1500 })
   assert.equal((await h.service.status('s1')).lastStop.reason, 'review-unavailable')
+  assert.equal(h.reviewers[0].messages.length, 2)
+  assert.equal(h.agent.session.events.filter((event) => event.type === 'subagent/catalog').length, 1)
+  assert.equal(h.archivedSessions.length, 1)
 })
 
 test('REVISE creates a separate rework goal with findings; only a subsequent fresh PASS closes', async (t) => {

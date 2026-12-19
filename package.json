@@ -1,7 +1,7 @@
 {
   "name": "dsh-continuous-mode",
-  "version": "1.13.1",
-  "description": "GPT-style persistent quality mode for DeepSeek Harness: a draggable reasoning-strength slider with explicit Off, infinity button and Canvas starfield crystal tube, manual-first AI-authored goals, deeper reasoning effort, native Agent Teams, and an isolated fresh-context reviewer that runs real verification in disposable workspaces while separating blocking defects from improvement and innovation advice.",
+  "version": "1.13.2",
+  "description": "GPT-style persistent quality mode for DeepSeek Harness: a draggable reasoning-strength slider with explicit Off, infinity button and Canvas starfield crystal tube, manual-first AI-authored goals, deeper reasoning effort, native Agent Teams, and an isolated, registry-visible read-only reviewer that performs real non-mutating verification and separates blocking defects from improvement and innovation advice.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -34,7 +34,7 @@
     "agent-teams"
   ],
   "engines": {
-    "dsh": ">=0.3.0-rc.2"
+    "dsh": ">=0.3.0-rc.4"
   },
   "dsh": {
     "bundle": {
