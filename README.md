@@ -10,13 +10,15 @@ DeepSeek Harness 的 GPT 风格「持续模式 / 持续质量模式」插件。�
 
 ## 安装
 
-要求 DeepSeek Harness `0.3.0-rc.4` 或更新版本。插件没有第三方运行时依赖，也没有安装脚本。
+要求 DeepSeek Harness `0.4.0-alpha.1` 或更新版本。旧版 DSH Desktop `0.3.0-rc.4` 请继续使用 `v1.13.2`。插件没有第三方运行时依赖，也没有安装脚本。
+
+`v1.14.0` 已在实际安装的 Windows 版 DSH Desktop `0.4.0-alpha.1` 上验证宿主加载、隔离启动与状态路由；模型选择、Goal、Agent Teams、reviewer 登记及历史归档所用接口也已按该版本重新核对。界面仍使用 DSH 原生模型菜单插槽，不依赖旧版固定菜单位置。
 
 ```sh
 dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
 ```
 
-也可以从 [GitHub Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.13.2](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/download/v1.13.2/dsh-continuous-mode-1.13.2.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
+也可以从 [GitHub Releases](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases) 下载带版本号的 `dsh-continuous-mode-<版本>.tgz`，例如 [v1.14.0](https://github.com/KaFuuChino2006/dsh-continuous-mode/releases/download/v1.14.0/dsh-continuous-mode-1.14.0.tgz)。安装后刷新或重新打开 DSH 桌面端，在输入框的模型菜单中使用；插件设置位于 **设置 → 插件 → dsh-continuous-mode**。
 
 ## 更新
 
@@ -103,7 +105,7 @@ dsh plugin --profile desktop add github:KaFuuChino2006/dsh-continuous-mode
 - `client.js` — 浏览器端：原生模型菜单内的一体化强度滑杆、`∞` 开启按钮、Canvas 星云水晶管、实时拖动预览与菜单重复行折叠。
 - `cordis.patch.yml` — DSH bundle 补丁。
 - `preview.png` — 普通档、刚开启、持续工作、独立打磨四种状态预览。
-- `test/` — 盲审门契约回归测试（含只读临时目录、策略钉定、子会话登记与固定标题、失败复用同一 reviewer、结束归档清理、建议不阻塞与终局结果直送主 Agent）、客户端样式回归测试、完成度结论解析、任务可靠性 Goal 守卫、持续模式归属与自动跟踪幂等性回归测试；当前共 50 项。`package.json` 中的版本为 `1.13.2`。
+- `test/` — 盲审门契约回归测试（含只读临时目录、策略钉定、子会话登记与固定标题、失败复用同一 reviewer、结束归档清理、建议不阻塞与终局结果直送主 Agent）、客户端样式回归测试、完成度结论解析、任务可靠性 Goal 守卫、持续模式归属与自动跟踪幂等性回归测试、发布清单兼容性检查；当前共 53 项。`package.json` 中的版本为 `1.14.0`。
 - `contrib/dsh-task-reliability/` — 配套任务可靠性插件 `dsh-task-reliability@0.4.17` 的 MIT 源码与本地补丁：自动任务严格跟随一个存活的原生 Goal；在插话、完成度校验、重启恢复、停滞唤醒前都会复核 Goal，已完成则结案，已暂停、解除武装、被替换或失联则停止任务且不唤醒，热重载也会收束已唤醒过的陈旧活动任务。**当持续模式拥有当前会话时，可靠性插件的自动跟踪会主动让路**：已有自动任务收束为 `paused`（`stopReason=continuous-mode`），不再重复插话，也不再登记第二个自动任务；手动任务和独立使用不受影响。完成度校验区分 `pass` / `blocking` / `advisory`，只有阻塞项通过 `agent.steer(...)` 直接插话，可选打磨建议默认静默结案（可在设置关闭「静默可选建议」恢复严格提示）；自动跟踪按 `goalId` 幂等，并修复插件热重载时 `/task-reliability/api` 重复注册。可用 `npm pack ./contrib/dsh-task-reliability` 打包后在 DSH 中安装。
 
 ## 开发检查
@@ -115,7 +117,7 @@ node --test test/*.test.mjs
 
 ## English summary
 
-**English** · A Chinese-first, GPT-style persistent quality mode for DeepSeek Harness. The model menu keeps a normal draggable reasoning-strength slider and a separate `∞` button; only clicking `∞` turns it into the animated starfield crystal tube. Persistent mode is manual by default, with an opt-in **AI autonomy** setting. The AI authors its own native goal for substantive work instead of converting every message into one, raises the session's reasoning effort, and links native Agent Teams. Completion must pass a fresh-context native reviewer with non-empty evidence. Each reviewer is registered in the parent catalog with a version-3 `one-shot` descriptor, a fixed title, `read-only` sandbox mode, and approvals pinned to `never` before its first turn. It can inspect artifacts and run non-mutating checks against the original workspace; checks requiring writes are reported as limitations instead of bypassing confinement. Failed attempts reuse the same registered reviewer, and terminal or timed-out runs release it, archive it, and remove its scratch directory. Its report separates blocking `issues` from non-blocking, evidence-grounded `improvements` and `innovations` with benefit, approach, and cost/risk. Advisory ideas never turn PASS into rework; revisions create bounded rework goals and require a new review. Every terminal review outcome is sent back to the parent agent so it can deliver a user-facing final report or explain the unresolved failure; a user-initiated cancellation stays silent. Missing reviewer capability or confinement policy, sandbox failures, malformed verdicts, timeouts, or restrictions fail closed. State stores recovery metadata, not full chat or reviewer drafts; scratch directories are removed after review.
+**English** · A Chinese-first, GPT-style persistent quality mode for DeepSeek Harness. Version 1.14.0 supports DSH Desktop 0.4.0-alpha.1 and later; use 1.13.2 on 0.3.0-rc.4. Host loading, isolated startup and the state route were verified on an installed Windows build of 0.4.0-alpha.1, and the native model, Goal, Agent Teams, reviewer registration and history-archive contracts were rechecked against that release. The model menu keeps a normal draggable reasoning-strength slider and a separate `∞` button; only clicking `∞` turns it into the animated starfield crystal tube. Persistent mode is manual by default, with an opt-in **AI autonomy** setting. The AI authors its own native goal for substantive work instead of converting every message into one, raises the session's reasoning effort, and links native Agent Teams. Completion must pass a fresh-context native reviewer with non-empty evidence. Each reviewer is registered in the parent catalog with a version-3 `one-shot` descriptor, a fixed title, `read-only` sandbox mode, and approvals pinned to `never` before its first turn. It can inspect artifacts and run non-mutating checks against the original workspace; checks requiring writes are reported as limitations instead of bypassing confinement. Failed attempts reuse the same registered reviewer, and terminal or timed-out runs release it, archive it, and remove its scratch directory. Its report separates blocking `issues` from non-blocking, evidence-grounded `improvements` and `innovations` with benefit, approach, and cost/risk. Advisory ideas never turn PASS into rework; revisions create bounded rework goals and require a new review. Every terminal review outcome is sent back to the parent agent so it can deliver a user-facing final report or explain the unresolved failure; a user-initiated cancellation stays silent. Missing reviewer capability or confinement policy, sandbox failures, malformed verdicts, timeouts, or restrictions fail closed. State stores recovery metadata, not full chat or reviewer drafts; scratch directories are removed after review.
 
 ```sh
 dsh plugin add github:KaFuuChino2006/dsh-continuous-mode
